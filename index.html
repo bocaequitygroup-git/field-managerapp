@@ -478,6 +478,8 @@ body.has-bnav #toast { bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
       <button class="tile" data-act="nav" data-view="view-verify" type="button"><svg class="ico" viewBox="0 0 24 24"><path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6z"/><path d="m9 12 2.2 2.2L15.5 10"/></svg>Verify</button>
       <button class="tile" data-act="nav" data-view="view-history" type="button"><svg class="ico" viewBox="0 0 24 24"><path d="M4 8h14M14 4l4 4-4 4M20 16H6M10 12l-4 4 4 4"/></svg>Reassignments</button>
       <button class="tile" data-act="nav" data-view="view-scouting" type="button"><svg class="ico" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6"/><path d="m20 20-4.5-4.5"/></svg>Scouting</button>
+    <button class="tile" data-act="nav" data-view="view-irr-assign" type="button"><svg class="ico" viewBox="0 0 24 24"><path d="M12 3c3 4 5 6 5 9a5 5 0 0 1-10 0c0-3 2-5 5-9z"/></svg>Irrigation assignment</button>
+    <button class="tile" data-act="nav" data-view="view-irr-monitor" type="button"><svg class="ico" viewBox="0 0 24 24"><path d="M4 19V5M4 19h16"/><path d="m8 15 3-4 3 2 5-6"/></svg>Irrigation monitor</button>
     <button class="tile" data-act="nav" data-view="view-packhouse" type="button"><svg class="ico" viewBox="0 0 24 24"><path d="M3 8l9-5 9 5v8l-9 5-9-5z"/><path d="M3 8l9 5 9-5M12 13v8"/></svg>Packhouse</button>
     </div>
       <div class="hd-btns">
@@ -586,6 +588,24 @@ body.has-bnav #toast { bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
     <div id="scout-list"></div>
   </section>
 
+  <!-- irrigation: assignment (VPOS-IRR-SPEC-3.0) -->
+  <section id="view-irr-assign" class="view" hidden aria-labelledby="h-irr-assign">
+    <div class="viewbar"><button class="btn btn-back" data-act="back" type="button">Board</button><h2 id="h-irr-assign" tabindex="-1">Irrigation assignment</h2></div>
+    <div class="filters">
+      <label class="field"><span>Date</span><input type="date" class="input" id="ia-date" data-irr="date"></label>
+      <label class="field"><span>Cohort</span><select class="input" id="ia-cohort" data-irr="cohort"></select></label>
+    </div>
+    <div id="ia-body"></div>
+  </section>
+
+  <!-- irrigation: lifecycle monitor (VPOS-IRR-SPEC-3.0) -->
+  <section id="view-irr-monitor" class="view" hidden aria-labelledby="h-irr-mon">
+    <div class="viewbar"><button class="btn btn-back" data-act="back" type="button">Board</button><h2 id="h-irr-mon" tabindex="-1">Irrigation monitor</h2></div>
+    <p class="meta" id="im-meta"></p>
+    <div class="chips" id="im-chips" style="margin:8px 0 12px;"></div>
+    <div id="im-list"></div>
+  </section>
+
   <!-- 6. today / queue -->
   <section id="view-queue" class="view" hidden aria-labelledby="h-queue">
     <div class="viewbar"><button class="btn btn-back" data-act="back" type="button">Board</button><h2 id="h-queue" tabindex="-1">Today</h2></div>
@@ -692,6 +712,9 @@ const BOARD_REFRESH_MS = 15000;
 const ACTIONS = {
   login: 'login', logout: 'logout',
   listWorkers: 'list-workers',
+  irrCalendar: 'get-irrigation-calendar',
+  assignIrrigation: 'assign-irrigation',
+  waterDashboard: 'get-irrigation-water-dashboard',
   board: 'get-manager-board',
   reassignmentLog: 'get-reassignment-log',
   activityHistory: 'get-activity-history',
@@ -991,6 +1014,8 @@ const LOADERS = {
   'view-activity-log': () => loadActivityLog(),
   'view-history': () => loadHistory(),
   'view-scouting': () => loadScoutFindings(),
+  'view-irr-assign': () => loadIrrAssign(),
+  'view-irr-monitor': () => loadIrrMonitor(),
   'view-verify': () => { if (ui.vfSkip && state.vf) { ui.vfSkip = false; renderVerify(); } else { ui.vfSkip = false; loadVerify(); } },
   'view-verify-bed': () => { if (ui.vfSkip) { ui.vfSkip = false; return; } loadVerify({ silent: true }); }
 };
@@ -2608,6 +2633,189 @@ function confirmVerifyComplete(i) {
 /* ==========================================================================
    EVENTS
    ========================================================================== */
+/* ==========================================================================
+   IRRIGATION (VPOS-IRR-SPEC-3.0): manager assignment and lifecycle monitor
+   Every authorization figure comes from the server (assign-irrigation returns it; get-irrigation-water-dashboard returns the water rows).
+   The calendar figures shown while choosing beds are the calendar's own numbers, labelled as such. Nothing here calculates runtime,
+   gallons or a cutoff. The server refuses the whole request if any bed fails (for example MODE_B without an approved bed flow).
+   ========================================================================== */
+const IRR_MODE_LABEL_ = { MODE_A: 'MODE_A · whole zone', MODE_B: 'MODE_B · individual bed' };
+const irrLocalDate_ = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
+const irrT_ = iso => { if (!iso) return '—'; const t = Date.parse(iso); return isNaN(t) ? '—' : new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); };
+const irrN_ = v => (v === '' || v == null || isNaN(Number(v))) ? '—' : String(Math.round(Number(v) * 10) / 10);
+const irrPlanTxt_ = b => (b.minutes == null && b.gallons == null) ? 'no figure' : (irrN_(b.minutes) + ' min · ' + irrN_(b.gallons) + ' gal');
+const irrDetailText_ = d => typeof d === 'string' ? d : ((d && (d.message || d.errorCode)) || JSON.stringify(d));
+
+const IA = { date: '', cohortId: '', sel: {}, extra: '', mode: '', workers: {}, authMinutes: '', authGallons: '', reason: '', items: [], result: null };
+
+async function loadIrrAssign() {
+  const box = $('#ia-body');
+  if (!IA.date) IA.date = irrLocalDate_();
+  $('#ia-date').value = IA.date;
+  box.innerHTML = skeleton(3);
+  try {
+    const [cal] = await Promise.all([apiCall(ACTIONS.irrCalendar, { from: IA.date, to: IA.date }), ensureWorkers()]);
+    IA.items = ((cal && cal.items) || []).filter(i => i.date === IA.date);
+    if (!IA.items.some(i => i.cohortId === IA.cohortId)) { IA.cohortId = IA.items[0] ? IA.items[0].cohortId : ''; IA.sel = {}; }
+    renderIrrAssign();
+  } catch (err) { box.innerHTML = errBox(err.message, 'view-irr-assign'); }
+}
+const irrAssignItem_ = () => IA.items.find(i => i.cohortId === IA.cohortId) || null;
+
+function renderIrrAssign() {
+  const box = $('#ia-body');
+  $('#ia-cohort').innerHTML = IA.items.length
+    ? IA.items.map(i => `<option value="${esc(i.cohortId)}" ${i.cohortId === IA.cohortId ? 'selected' : ''}>${esc(i.cohortId)} · ${esc(i.cropName || i.cropId || '')}</option>`).join('')
+    : '<option value="">Nothing scheduled</option>';
+  const item = irrAssignItem_();
+  const h = [];
+  if (!item) h.push(`<p class="hint">Nothing is scheduled on the irrigation calendar for ${esc(IA.date)}. You can still enter beds below with an off-calendar figure.</p>`);
+  else {
+    if (!item.assignable) h.push(`<div class="errbox" role="alert"><h3>Irrigation is closed for this cohort</h3><p>${esc(item.blockedReason || '')}</p></div>`);
+    h.push(`<p class="meta">Planted ${esc(item.plantingDate || '—')} · ${esc(item.cropName || item.cropId || '')} · day ${esc(item.dayAfterPlanting == null ? '—' : item.dayAfterPlanting)}${item.shortfall ? ' · short of the calendar target' : ''}</p>`);
+    h.push('<div class="list">' + (item.beds || []).map(b => `
+      <label class="item" style="display:flex;gap:10px;align-items:flex-start;cursor:pointer;">
+        <input type="checkbox" data-irr="bed" data-bed="${esc(b.bedId)}" ${IA.sel[b.bedId] ? 'checked' : ''} style="margin-top:4px;">
+        <div style="flex:1;min-width:0;">
+          <div class="item-top"><span class="item-title">${esc(b.bedId)}</span><span class="item-time">${esc(b.zoneId || 'zone unknown')}</span></div>
+          <div class="chips"><span class="chip neutral">Calendar: ${esc(irrPlanTxt_(b))}</span>${b.estimated ? '<span class="chip med">Estimate</span>' : ''}${b.status ? `<span class="chip neutral">${esc(b.status)}</span>` : ''}</div>
+          ${b.workerName ? `<p class="sub">Currently: ${esc(b.workerName)}</p>` : ''}
+        </div>
+      </label>`).join('') + '</div>');
+  }
+  h.push(`<div class="field" style="margin-top:12px;"><span>Operating mode</span>
+    <div class="chips">${['MODE_A', 'MODE_B'].map(m => `<button type="button" class="chip ${IA.mode === m ? 'crit' : 'neutral'}" data-irr="mode" data-v="${m}">${esc(IRR_MODE_LABEL_[m])}</button>`).join('')}</div></div>`);
+  h.push(`<div class="field" style="margin-top:12px;"><span>Workers</span>
+    <div class="chips">${state.workers.map(w => `<button type="button" class="chip ${IA.workers[w.id] ? 'crit' : 'neutral'}" data-irr="worker" data-v="${esc(w.id)}">${esc(w.name)}</button>`).join('') || '<span class="sub">No workers loaded.</span>'}</div></div>`);
+  h.push(`<div class="field" style="margin-top:12px;"><span>Extra beds not on the calendar (comma-separated)</span><input class="input" data-irr-input="extra" value="${esc(IA.extra)}" autocomplete="off" placeholder="e.g. B1-07, B1-08"></div>`);
+  h.push(`<div class="field"><span>Off-calendar minutes (MODE_A)</span><input class="input" type="number" min="0" data-irr-input="authMinutes" value="${esc(IA.authMinutes)}"></div>`);
+  h.push(`<div class="field"><span>Off-calendar gallons (MODE_B)</span><input class="input" type="number" min="0" data-irr-input="authGallons" value="${esc(IA.authGallons)}"></div>`);
+  h.push(`<div class="field"><span>Reason</span><input class="input" maxlength="300" data-irr-input="reason" value="${esc(IA.reason)}" autocomplete="off"></div>`);
+  h.push('<p class="hint">The off-calendar fields apply only to a bed with no calendar figure. The server decides whether they are needed and refuses the request if a figure or a reason is missing.</p>');
+  h.push('<button class="btn btn-primary block" type="button" data-act="irr-assign-review" style="margin-top:10px;">Review assignment</button>');
+  h.push(irrResultHtml_(IA.result));
+  box.innerHTML = h.join('');
+}
+
+function irrResultHtml_(r) {
+  if (!r) return '';
+  const auth = r.authorization || [], failed = r.failed || [], skipped = r.skipped || [];
+  let h = '<div class="item-top" style="margin-top:16px;"><span class="item-title">Result</span></div>';
+  h += `<p class="meta">${esc(r.created || 0)} session(s) created${r.overrideUsed ? ' · off-calendar authorization used' : ''}${r.notOnCalendar ? ' · not on the calendar for this date' : ''}</p>`;
+  if (auth.length) h += '<div class="list">' + auth.map(a => `
+    <div class="item"><div class="item-top"><span class="item-title">${esc(a.bedId)}</span><span class="item-time">${esc(a.basis || '')}</span></div>
+      <div class="chips"><span class="chip neutral">${esc(irrN_(a.minutes))} min</span>${a.gallons != null ? `<span class="chip neutral">${esc(irrN_(a.gallons))} gal</span>` : ''}${(a.flags || []).map(f => `<span class="chip med">${esc(f)}</span>`).join('')}</div></div>`).join('') + '</div>';
+  if (failed.length || skipped.length) h += '<div class="list">' + failed.concat(skipped).map(f => `
+    <div class="item stripe crit"><div class="item-top"><span class="item-title">${esc(f.bedId || '')}</span></div><p>${esc(irrDetailText_(f.detail))}</p></div>`).join('') + '</div>';
+  h += advisoryHtml(r);
+  return h;
+}
+
+function irrAssignPayload_() {
+  const bedIds = Object.keys(IA.sel).filter(b => IA.sel[b]);
+  IA.extra.split(',').map(s => s.trim().toUpperCase()).filter(Boolean).forEach(b => { if (bedIds.indexOf(b) < 0) bedIds.push(b); });
+  const p = { cohortId: IA.cohortId, date: IA.date, bedIds, workerIds: Object.keys(IA.workers).filter(w => IA.workers[w]), operatingMode: IA.mode };
+  const m = Number(IA.authMinutes), g = Number(IA.authGallons);
+  if (IA.authMinutes !== '' && m > 0) p.authorizedMinutes = m;
+  if (IA.authGallons !== '' && g > 0) p.authorizedGallons = g;
+  if (String(IA.reason).trim()) p.overrideReason = String(IA.reason).trim();
+  return p;
+}
+
+function irrAssignReview() {
+  const p = irrAssignPayload_();
+  if (!p.cohortId && !p.bedIds.length) { toast('Choose a cohort or enter a bed.'); return; }
+  if (!p.bedIds.length) { toast('Choose at least one bed.'); return; }
+  if (!p.operatingMode) { toast('Choose an operating mode, MODE_A or MODE_B.'); return; }
+  if (!p.workerIds.length) { toast('Choose at least one worker.'); return; }
+  const item = irrAssignItem_();
+  const lines = p.bedIds.map(b => {
+    const row = item && (item.beds || []).find(x => x.bedId === b);
+    return `<li>${esc(b)}: ${row ? 'calendar ' + esc(irrPlanTxt_(row)) : 'not on the calendar, server will check the off-calendar figure'}</li>`;
+  }).join('');
+  const body = `<p class="meta">${esc(p.cohortId || 'No cohort')} · ${esc(p.date)} · ${esc(IRR_MODE_LABEL_[p.operatingMode])}</p>
+    <p class="sub">Workers: ${esc(p.workerIds.map(workerName).join(', '))}</p>
+    <ul>${lines}</ul>
+    <p class="hint">The calendar figures are shown for reference. The server authorizes each bed when you assign, and it refuses the whole request if any bed fails.</p>`;
+  openSheet({ title: 'Assign irrigation', body, actions: [{
+    label: 'Assign irrigation', primary: true, progress: 'Assigning irrigation…',
+    done: 'Irrigation assigned. The authorization for each bed is shown on this screen.',
+    run: async () => { const r = await apiCall(ACTIONS.assignIrrigation, p, 60000); IA.result = r; renderIrrAssign(); return r; }
+  }] });
+}
+
+/* ----- lifecycle monitor ----- */
+const IM = { rows: [], filter: 'all', overdue: 0, outstanding: 0 };
+const IRR_FILTERS_ = [
+  ['all', 'All', () => true],
+  ['notStarted', 'Not started', r => r.sessionStatus !== 'COMPLETED' && r.waterFlowStatus === 'NOT_STARTED'],
+  ['flowing', 'Flowing', r => r.waterFlowStatus === 'FLOWING' && !r.cutoffOverdue],
+  ['overdue', 'Cutoff passed', r => !!r.cutoffOverdue],
+  ['awaiting', 'Awaiting closure', r => !!r.closureOutstanding],
+  ['closed', 'Closure confirmed', r => r.waterFlowStatus === 'CLOSED' && r.sessionStatus !== 'COMPLETED'],
+  ['overrun', 'Overrun', r => !!r.overrunFlag],
+  ['completed', 'Completed', r => r.sessionStatus === 'COMPLETED']
+];
+async function loadIrrMonitor() {
+  const box = $('#im-list');
+  box.innerHTML = skeleton(4);
+  try {
+    const [res] = await Promise.all([apiCall(ACTIONS.waterDashboard, { sinceDays: 14 }), ensureWorkers()]);
+    IM.rows = (res && res.rows) || [];
+    IM.overdue = (res && res.overdueCutoffs) || 0;
+    IM.outstanding = (res && res.outstandingClosures) || 0;
+    renderIrrMonitor();
+  } catch (err) { box.innerHTML = errBox(err.message, 'view-irr-monitor'); }
+}
+function irrRowWater_(r) {
+  if (r.sessionStatus === 'COMPLETED') return 'Completed';
+  if (r.waterFlowStatus === 'NOT_STARTED') return 'Not started';
+  if (r.waterFlowStatus === 'FLOWING') return r.cutoffOverdue ? 'Cutoff passed · awaiting closure' : 'Flowing';
+  if (r.waterFlowStatus === 'CLOSED') return 'Closure confirmed';
+  return r.waterFlowStatus || '—';
+}
+function renderIrrMonitor() {
+  $('#im-meta').textContent = `${IM.overdue} cutoff(s) passed · ${IM.outstanding} awaiting physical closure · last 14 days`;
+  $('#im-chips').innerHTML = IRR_FILTERS_.map(([k, label, fn]) => {
+    const n = IM.rows.filter(fn).length;
+    return `<button type="button" class="chip ${IM.filter === k ? 'crit' : 'neutral'}" data-act="irr-filter" data-f="${k}">${esc(label)} (${n})</button>`;
+  }).join('');
+  const fn = (IRR_FILTERS_.find(f => f[0] === IM.filter) || IRR_FILTERS_[0])[2];
+  const rows = IM.rows.filter(fn);
+  const note = '<p class="hint">Inspection results are saved in the activity notes and are not shown on this dashboard. Closure times are worker-reported unless marked equipment-verified.</p>';
+  if (!rows.length) { $('#im-list').innerHTML = note + empty('No irrigation runs here', 'Nothing matches this filter in the last 14 days.'); return; }
+  $('#im-list').innerHTML = note + '<div class="list">' + rows.map(r => `
+    <div class="item ${r.cutoffOverdue ? 'stripe crit' : ''}">
+      <div class="item-top"><span class="item-title">${esc(r.bedId || '')} · ${esc(workerName(r.workerId))}</span><span class="item-time">${esc(irrT_(r.waterFlowStartedAt))}</span></div>
+      <div class="chips">
+        <span class="chip neutral">${esc(IRR_MODE_LABEL_[r.operatingMode] || 'Mode not set')}</span>
+        <span class="chip ${r.cutoffOverdue ? 'crit' : 'neutral'}">${esc(irrRowWater_(r))}</span>
+        <span class="chip neutral">Activity: ${esc(String(r.sessionStatus || '').toLowerCase())}</span>
+        ${r.overrunFlag ? `<span class="chip med">Overrun ${esc(irrN_(r.overrunSeconds))} s</span>` : ''}
+        <span class="chip neutral">${r.cutoffMethod === 'AUTOMATIC_ZONE_SOLENOID' ? 'Automatic cutoff' : 'Manual cutoff alert'}</span>
+      </div>
+      <p class="sub">Labor ${esc(irrN_(r.workerLaborMinutes))} min (worker activity) · Hydraulic ${esc(irrN_(r.hydraulicRuntimeMinutes))} min (water flow)</p>
+      <p class="sub">Cutoff ${esc(irrT_(r.authorizedCutoffAt))}${r.physicalClosureConfirmedAt ? ' · closed ' + esc(irrT_(r.physicalClosureConfirmedAt)) + ' (' + (r.closureVerification === 'INDEPENDENTLY_VERIFIED' ? 'equipment-verified' : 'worker-reported, not sensor-verified') + ')' : ''}</p>
+    </div>`).join('') + '</div>';
+}
+
+/* ----- irrigation events (separate from the main data-act switch) ----- */
+document.addEventListener('change', e => {
+  const t = e.target.closest('[data-irr]'); if (!t) return;
+  if (t.dataset.irr === 'date') { IA.date = t.value; IA.cohortId = ''; IA.sel = {}; IA.result = null; loadIrrAssign(); }
+  else if (t.dataset.irr === 'cohort') { IA.cohortId = t.value; IA.sel = {}; IA.result = null; renderIrrAssign(); }
+  else if (t.dataset.irr === 'bed') { IA.sel[t.dataset.bed] = t.checked; }
+});
+document.addEventListener('click', e => {
+  const t = e.target.closest('[data-irr]'); if (!t || t.tagName !== 'BUTTON') return;
+  if (t.dataset.irr === 'mode') { IA.mode = t.dataset.v; renderIrrAssign(); }
+  else if (t.dataset.irr === 'worker') { IA.workers[t.dataset.v] = !IA.workers[t.dataset.v]; renderIrrAssign(); }
+});
+document.addEventListener('input', e => {
+  const t = e.target.closest('[data-irr-input]'); if (!t) return;
+  IA[t.dataset.irrInput] = t.value;
+});
+
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-act]'); if (!t) return;
   const i = Number(t.dataset.i);
@@ -2616,6 +2824,8 @@ document.addEventListener('click', e => {
     case 'logout': logout(); break;
     case 'refresh': (LOADERS[ui.view] || (() => {}))(); break;
     case 'nav': switchView(t.dataset.view); break;
+    case 'irr-assign-review': irrAssignReview(); break;
+    case 'irr-filter': IM.filter = t.dataset.f; renderIrrMonitor(); break;
     case 'more': setMore_($('#more-panel').hidden); break;
     case 'back': switchView('view-board'); break;
     case 'retry': (LOADERS[t.dataset.view] || (() => {}))(); break;
