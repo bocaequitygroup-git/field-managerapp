@@ -2637,16 +2637,15 @@ function confirmVerifyComplete(i) {
    IRRIGATION (VPOS-IRR-SPEC-3.0): manager assignment and lifecycle monitor
    Every authorization figure comes from the server (assign-irrigation returns it; get-irrigation-water-dashboard returns the water rows).
    The calendar figures shown while choosing beds are the calendar's own numbers, labelled as such. Nothing here calculates runtime,
-   gallons or a cutoff. The server refuses the whole request if any bed fails (for example MODE_B without an approved bed flow).
+   gallons or a cutoff. The server refuses the whole request if any bed fails (for example a bed that is not in a production zone).
    ========================================================================== */
-const IRR_MODE_LABEL_ = { MODE_A: 'MODE_A · whole zone', MODE_B: 'MODE_B · individual bed' };
 const irrLocalDate_ = () => { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); };
 const irrT_ = iso => { if (!iso) return '—'; const t = Date.parse(iso); return isNaN(t) ? '—' : new Date(t).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }); };
 const irrN_ = v => (v === '' || v == null || isNaN(Number(v))) ? '—' : String(Math.round(Number(v) * 10) / 10);
 const irrPlanTxt_ = b => (b.minutes == null && b.gallons == null) ? 'no figure' : (irrN_(b.minutes) + ' min · ' + irrN_(b.gallons) + ' gal');
 const irrDetailText_ = d => typeof d === 'string' ? d : ((d && (d.message || d.errorCode)) || JSON.stringify(d));
 
-const IA = { date: '', cohortId: '', sel: {}, extra: '', mode: '', workers: {}, authMinutes: '', authGallons: '', reason: '', items: [], result: null };
+const IA = { date: '', cohortId: '', sel: {}, extra: '', workers: {}, authMinutes: '', items: [], result: null };   // authMinutes = Duration (minutes), used only where VPOS has no calculated runtime
 
 async function loadIrrAssign() {
   const box = $('#ia-body');
@@ -2683,15 +2682,11 @@ function renderIrrAssign() {
         </div>
       </label>`).join('') + '</div>');
   }
-  h.push(`<div class="field" style="margin-top:12px;"><span>Operating mode</span>
-    <div class="chips">${['MODE_A', 'MODE_B'].map(m => `<button type="button" class="chip ${IA.mode === m ? 'crit' : 'neutral'}" data-irr="mode" data-v="${m}">${esc(IRR_MODE_LABEL_[m])}</button>`).join('')}</div></div>`);
   h.push(`<div class="field" style="margin-top:12px;"><span>Workers</span>
     <div class="chips">${state.workers.map(w => `<button type="button" class="chip ${IA.workers[w.id] ? 'crit' : 'neutral'}" data-irr="worker" data-v="${esc(w.id)}">${esc(w.name)}</button>`).join('') || '<span class="sub">No workers loaded.</span>'}</div></div>`);
   h.push(`<div class="field" style="margin-top:12px;"><span>Extra beds not on the calendar (comma-separated)</span><input class="input" data-irr-input="extra" value="${esc(IA.extra)}" autocomplete="off" placeholder="e.g. B1-07, B1-08"></div>`);
-  h.push(`<div class="field"><span>Off-calendar minutes (MODE_A)</span><input class="input" type="number" min="0" data-irr-input="authMinutes" value="${esc(IA.authMinutes)}"></div>`);
-  h.push(`<div class="field"><span>Off-calendar gallons (MODE_B)</span><input class="input" type="number" min="0" data-irr-input="authGallons" value="${esc(IA.authGallons)}"></div>`);
-  h.push(`<div class="field"><span>Reason</span><input class="input" maxlength="300" data-irr-input="reason" value="${esc(IA.reason)}" autocomplete="off"></div>`);
-  h.push('<p class="hint">The off-calendar fields apply only to a bed with no calendar figure. The server decides whether they are needed and refuses the request if a figure or a reason is missing.</p>');
+  h.push(`<div class="field"><span>Duration (minutes), only for a bed with no calculated runtime</span><input class="input" type="number" min="0" data-irr-input="authMinutes" value="${esc(IA.authMinutes)}"></div>`);
+  h.push('<p class="hint">VPOS calculates each bed\'s runtime from the irrigation calendar. The Duration is used only where no bed in a zone has a calculated runtime; otherwise it is ignored. Nothing is assigned if a bed has neither.</p>');
   h.push('<button class="btn btn-primary block" type="button" data-act="irr-assign-review" style="margin-top:10px;">Review assignment</button>');
   h.push(irrResultHtml_(IA.result));
   box.innerHTML = h.join('');
@@ -2701,10 +2696,10 @@ function irrResultHtml_(r) {
   if (!r) return '';
   const auth = r.authorization || [], failed = r.failed || [], skipped = r.skipped || [];
   let h = '<div class="item-top" style="margin-top:16px;"><span class="item-title">Result</span></div>';
-  h += `<p class="meta">${esc(r.created || 0)} session(s) created${r.overrideUsed ? ' · off-calendar authorization used' : ''}${r.notOnCalendar ? ' · not on the calendar for this date' : ''}</p>`;
+  h += `<p class="meta">${esc(r.created || 0)} session(s) created</p>`;
   if (auth.length) h += '<div class="list">' + auth.map(a => `
-    <div class="item"><div class="item-top"><span class="item-title">${esc(a.bedId)}</span><span class="item-time">${esc(a.basis || '')}</span></div>
-      <div class="chips"><span class="chip neutral">${esc(irrN_(a.minutes))} min</span>${a.gallons != null ? `<span class="chip neutral">${esc(irrN_(a.gallons))} gal</span>` : ''}${(a.flags || []).map(f => `<span class="chip med">${esc(f)}</span>`).join('')}</div></div>`).join('') + '</div>';
+    <div class="item"><div class="item-top"><span class="item-title">${esc(a.bedId)}</span><span class="item-time">${esc(a.basis === 'SYSTEM_CALCULATED' ? 'calculated' : a.basis === 'MANAGER_DURATION' ? 'manager duration' : (a.basis || ''))}</span></div>
+      <div class="chips"><span class="chip neutral">${esc(irrN_(a.minutes))} min</span>${(a.flags || []).map(f => `<span class="chip med">${esc(f)}</span>`).join('')}</div></div>`).join('') + '</div>';
   if (failed.length || skipped.length) h += '<div class="list">' + failed.concat(skipped).map(f => `
     <div class="item stripe crit"><div class="item-top"><span class="item-title">${esc(f.bedId || '')}</span></div><p>${esc(irrDetailText_(f.detail))}</p></div>`).join('') + '</div>';
   h += advisoryHtml(r);
@@ -2714,11 +2709,9 @@ function irrResultHtml_(r) {
 function irrAssignPayload_() {
   const bedIds = Object.keys(IA.sel).filter(b => IA.sel[b]);
   IA.extra.split(',').map(s => s.trim().toUpperCase()).filter(Boolean).forEach(b => { if (bedIds.indexOf(b) < 0) bedIds.push(b); });
-  const p = { cohortId: IA.cohortId, date: IA.date, bedIds, workerIds: Object.keys(IA.workers).filter(w => IA.workers[w]), operatingMode: IA.mode };
-  const m = Number(IA.authMinutes), g = Number(IA.authGallons);
-  if (IA.authMinutes !== '' && m > 0) p.authorizedMinutes = m;
-  if (IA.authGallons !== '' && g > 0) p.authorizedGallons = g;
-  if (String(IA.reason).trim()) p.overrideReason = String(IA.reason).trim();
+  const p = { cohortId: IA.cohortId, date: IA.date, bedIds, workerIds: Object.keys(IA.workers).filter(w => IA.workers[w]) };
+  const m = Number(IA.authMinutes);
+  if (IA.authMinutes !== '' && m > 0) p.runtimeMinutes = m;
   return p;
 }
 
@@ -2726,14 +2719,13 @@ function irrAssignReview() {
   const p = irrAssignPayload_();
   if (!p.cohortId && !p.bedIds.length) { toast('Choose a cohort or enter a bed.'); return; }
   if (!p.bedIds.length) { toast('Choose at least one bed.'); return; }
-  if (!p.operatingMode) { toast('Choose an operating mode, MODE_A or MODE_B.'); return; }
   if (!p.workerIds.length) { toast('Choose at least one worker.'); return; }
   const item = irrAssignItem_();
   const lines = p.bedIds.map(b => {
     const row = item && (item.beds || []).find(x => x.bedId === b);
     return `<li>${esc(b)}: ${row ? 'calendar ' + esc(irrPlanTxt_(row)) : 'not on the calendar, server will check the off-calendar figure'}</li>`;
   }).join('');
-  const body = `<p class="meta">${esc(p.cohortId || 'No cohort')} · ${esc(p.date)} · ${esc(IRR_MODE_LABEL_[p.operatingMode])}</p>
+  const body = `<p class="meta">${esc(p.cohortId || 'No cohort')} · ${esc(p.date)}</p>
     <p class="sub">Workers: ${esc(p.workerIds.map(workerName).join(', '))}</p>
     <ul>${lines}</ul>
     <p class="hint">The calendar figures are shown for reference. The server authorizes each bed when you assign, and it refuses the whole request if any bed fails.</p>`;
@@ -2788,7 +2780,7 @@ function renderIrrMonitor() {
     <div class="item ${r.cutoffOverdue ? 'stripe crit' : ''}">
       <div class="item-top"><span class="item-title">${esc(r.bedId || '')} · ${esc(workerName(r.workerId))}</span><span class="item-time">${esc(irrT_(r.waterFlowStartedAt))}</span></div>
       <div class="chips">
-        <span class="chip neutral">${esc(IRR_MODE_LABEL_[r.operatingMode] || 'Mode not set')}</span>
+        ${r.operatingMode === 'MODE_B' ? '<span class="chip neutral">Legacy individual-bed run</span>' : ''}
         <span class="chip ${r.cutoffOverdue ? 'crit' : 'neutral'}">${esc(irrRowWater_(r))}</span>
         <span class="chip neutral">Activity: ${esc(String(r.sessionStatus || '').toLowerCase())}</span>
         ${r.overrunFlag ? `<span class="chip med">Overrun ${esc(irrN_(r.overrunSeconds))} s</span>` : ''}
@@ -2808,7 +2800,6 @@ document.addEventListener('change', e => {
 });
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-irr]'); if (!t || t.tagName !== 'BUTTON') return;
-  if (t.dataset.irr === 'mode') { IA.mode = t.dataset.v; renderIrrAssign(); }
   else if (t.dataset.irr === 'worker') { IA.workers[t.dataset.v] = !IA.workers[t.dataset.v]; renderIrrAssign(); }
 });
 document.addEventListener('input', e => {
