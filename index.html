@@ -593,7 +593,6 @@ body.has-bnav #toast { bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
     <div class="viewbar"><button class="btn btn-back" data-act="back" type="button">Board</button><h2 id="h-irr-assign" tabindex="-1">Irrigation assignment</h2></div>
     <div class="filters">
       <label class="field"><span>Date</span><input type="date" class="input" id="ia-date" data-irr="date"></label>
-      <label class="field"><span>Cohort</span><select class="input" id="ia-cohort" data-irr="cohort"></select></label>
     </div>
     <div id="ia-body"></div>
   </section>
@@ -713,6 +712,7 @@ const ACTIONS = {
   login: 'login', logout: 'logout',
   listWorkers: 'list-workers',
   irrCalendar: 'get-irrigation-calendar',
+  irrReadiness: 'get-irrigation-readiness',   // one row per bed: planned zone, assignable, bed status, cohort, crop (Code_main.gs / IrrigationLayoutGate.gs)
   assignIrrigation: 'assign-irrigation',
   waterDashboard: 'get-irrigation-water-dashboard',
   board: 'get-manager-board',
@@ -880,6 +880,7 @@ async function apiCall(action, payload = {}, timeoutMs) {
   setConn('online');
   if (json && (json.ok === false || json.success === false || (json.error && json.ok !== true))) {
     const e = apiError(json.error || json.message || 'The request failed.', json.code || 'API');
+    if (json.details) e.details = json.details;   // structured refusal detail (assign-irrigation: problems, recommendedNextStart)
     if (state.managerId && (['UNAUTHENTICATED', 'ROLE_NOT_ALLOWED'].includes(String(json.code)) || /unauthori[sz]ed|session (expired|ended)/i.test(e.message))) forceLogout(e.message || 'Your session ended. Sign in again.');
     throw e;
   }
@@ -2645,58 +2646,279 @@ const irrN_ = v => (v === '' || v == null || isNaN(Number(v))) ? '—' : String(
 const irrPlanTxt_ = b => (b.minutes == null && b.gallons == null) ? 'no figure' : (irrN_(b.minutes) + ' min · ' + irrN_(b.gallons) + ' gal');
 const irrDetailText_ = d => typeof d === 'string' ? d : ((d && (d.message || d.errorCode)) || JSON.stringify(d));
 
-const IA = { date: '', cohortId: '', sel: {}, extra: '', workers: {}, authMinutes: '', items: [], result: null };   // authMinutes = Duration (minutes), used only where VPOS has no calculated runtime
+/* ----- ACT_031 composer: Screen 1 (beds + water target) -> Screen 2 (zone preview + schedule) -> Screen 3 (conflict approval sheet) -----
+   The manager never picks an operating mode. The server groups the beds by planned zone and owns every figure: runtime, GPM, start, cutoff.
+   Screen 2 is a server dry run (assign-irrigation dryRun:true, writes nothing). A conflicting start is never moved silently: the server refuses it with
+   SCHEDULE_CONFLICT_APPROVAL_REQUIRED and the recommended slot, and only an explicit manager approval re-sends it. */
+const IA = { date: '', step: 1, beds: [], hidden: 0, calBed: {}, sel: {}, gallons: {}, bulk: '', zoneMin: {}, ack: {}, startTime: '', workers: {},
+             preview: null, prevErr: null, prevBusy: false, prevSeq: 0, result: null, open: {} };
+const IRR_BLOCK_RE_ = /^Block [1-4]$/;
+const irrHM_ = iso => { const t = Date.parse(iso); return isNaN(t) ? '—' : new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }); };
+const irrN2_ = v => (v === '' || v == null || isNaN(Number(v))) ? '—' : String(Math.round(Number(v) * 100) / 100);
+const irrPos_ = v => { const n = Number(v); return (v === '' || v == null || !isFinite(n) || n <= 0) ? null : n; };
+const irrBedNo_ = id => { const m = /(\d+)$/.exec(String(id)); return m ? Number(m[1]) : 0; };
+const irrSelIds_ = () => Object.keys(IA.sel).filter(b => IA.sel[b]);
+const irrWorkerIds_ = () => Object.keys(IA.workers).filter(w => IA.workers[w]);
 
 async function loadIrrAssign() {
   const box = $('#ia-body');
   if (!IA.date) IA.date = irrLocalDate_();
   $('#ia-date').value = IA.date;
+  IA.step = 1; IA.preview = null; IA.prevErr = null;
   box.innerHTML = skeleton(3);
   try {
-    const [cal] = await Promise.all([apiCall(ACTIONS.irrCalendar, { from: IA.date, to: IA.date }), ensureWorkers()]);
-    IA.items = ((cal && cal.items) || []).filter(i => i.date === IA.date);
-    if (!IA.items.some(i => i.cohortId === IA.cohortId)) { IA.cohortId = IA.items[0] ? IA.items[0].cohortId : ''; IA.sel = {}; }
+    const [cal, rd] = await Promise.all([apiCall(ACTIONS.irrCalendar, { from: IA.date, to: IA.date }), apiCall(ACTIONS.irrReadiness), ensureWorkers()]);
+    const calBed = {};
+    ((cal && cal.items) || []).filter(i => i.date === IA.date).forEach(it => (it.beds || []).forEach(b => {
+      calBed[String(b.bedId).toUpperCase()] = { minutes: b.minutes, gallons: b.gallons, estimated: !!b.estimated, cohortId: it.cohortId, cropName: it.cropName || it.cropId || '',
+        assignable: it.assignable !== false, blockedReason: it.blockedReason || '' };
+    }));
+    IA.calBed = calBed;
+    const all = listOf(rd, 'beds').filter(b => IRR_BLOCK_RE_.test(String(g(b, 'blockId') || '')));   // Zone 5 markers are never shown
+    IA.hidden = all.filter(b => String(g(b, 'bedStatus') || '').toUpperCase() !== 'GROWING').length;
+    IA.beds = all.filter(b => String(g(b, 'bedStatus') || '').toUpperCase() === 'GROWING').map(b => {
+      const id = String(g(b, 'bedId')).toUpperCase(), c = calBed[id];
+      return { id, block: String(g(b, 'blockId')), zone: String(g(b, 'zoneId') || ''), cohort: String(g(b, 'cohortId') || (c && c.cohortId) || ''),
+               crop: String(g(b, 'cropId') || (c && c.cropName) || ''), lockReason: g(b, 'zoneVerified') === false ? (String(g(b, 'reason') || '') || 'No irrigation zone on file for this bed.') : '' };
+    }).sort((a, b) => a.block.localeCompare(b.block) || irrBedNo_(a.id) - irrBedNo_(b.id));
+    Object.keys(IA.sel).forEach(id => { if (!IA.beds.some(b => b.id === id)) delete IA.sel[id]; });
     renderIrrAssign();
   } catch (err) { box.innerHTML = errBox(err.message, 'view-irr-assign'); }
 }
-const irrAssignItem_ = () => IA.items.find(i => i.cohortId === IA.cohortId) || null;
+
+function irrBedState_(b) {
+  const c = IA.calBed[b.id] || null;
+  if (b.lockReason) return { lock: b.lockReason, label: 'LOCKED: NOT ASSIGNABLE' };
+  if (c && !c.assignable) return { lock: c.blockedReason || 'Irrigation is closed for this cohort.', label: 'LOCKED: IRRIGATION CLOSED' };
+  return { lock: '', label: '', advisory: c ? '' : 'Not on the irrigation calendar for ' + IA.date };
+}
+const irrSelectable_ = () => IA.beds.filter(b => !irrBedState_(b).lock);
 
 function renderIrrAssign() {
-  const box = $('#ia-body');
-  $('#ia-cohort').innerHTML = IA.items.length
-    ? IA.items.map(i => `<option value="${esc(i.cohortId)}" ${i.cohortId === IA.cohortId ? 'selected' : ''}>${esc(i.cohortId)} · ${esc(i.cropName || i.cropId || '')}</option>`).join('')
-    : '<option value="">Nothing scheduled</option>';
-  const item = irrAssignItem_();
-  const h = [];
-  if (!item) h.push(`<p class="hint">Nothing is scheduled on the irrigation calendar for ${esc(IA.date)}. You can still enter beds below with an off-calendar figure.</p>`);
-  else {
-    if (!item.assignable) h.push(`<div class="errbox" role="alert"><h3>Irrigation is closed for this cohort</h3><p>${esc(item.blockedReason || '')}</p></div>`);
-    h.push(`<p class="meta">Planted ${esc(item.plantingDate || '—')} · ${esc(item.cropName || item.cropId || '')} · day ${esc(item.dayAfterPlanting == null ? '—' : item.dayAfterPlanting)}${item.shortfall ? ' · short of the calendar target' : ''}</p>`);
-    h.push('<div class="list">' + (item.beds || []).map(b => `
-      <label class="item" style="display:flex;gap:10px;align-items:flex-start;cursor:pointer;">
-        <input type="checkbox" data-irr="bed" data-bed="${esc(b.bedId)}" ${IA.sel[b.bedId] ? 'checked' : ''} style="margin-top:4px;">
-        <div style="flex:1;min-width:0;">
-          <div class="item-top"><span class="item-title">${esc(b.bedId)}</span><span class="item-time">${esc(b.zoneId || 'zone unknown')}</span></div>
-          <div class="chips"><span class="chip neutral">Calendar: ${esc(irrPlanTxt_(b))}</span>${b.estimated ? '<span class="chip med">Estimate</span>' : ''}${b.status ? `<span class="chip neutral">${esc(b.status)}</span>` : ''}</div>
-          ${b.workerName ? `<p class="sub">Currently: ${esc(b.workerName)}</p>` : ''}
-        </div>
-      </label>`).join('') + '</div>');
-  }
-  h.push(`<div class="field" style="margin-top:12px;"><span>Workers</span>
-    <div class="chips">${state.workers.map(w => `<button type="button" class="chip ${IA.workers[w.id] ? 'crit' : 'neutral'}" data-irr="worker" data-v="${esc(w.id)}">${esc(w.name)}</button>`).join('') || '<span class="sub">No workers loaded.</span>'}</div></div>`);
-  h.push(`<div class="field" style="margin-top:12px;"><span>Extra beds not on the calendar (comma-separated)</span><input class="input" data-irr-input="extra" value="${esc(IA.extra)}" autocomplete="off" placeholder="e.g. B1-07, B1-08"></div>`);
-  h.push(`<div class="field"><span>Duration (minutes), only for a bed with no calculated runtime</span><input class="input" type="number" min="0" data-irr-input="authMinutes" value="${esc(IA.authMinutes)}"></div>`);
-  h.push('<p class="hint">VPOS calculates each bed\'s runtime from the irrigation calendar. The Duration is used only where no bed in a zone has a calculated runtime; otherwise it is ignored. Nothing is assigned if a bed has neither.</p>');
-  h.push('<button class="btn btn-primary block" type="button" data-act="irr-assign-review" style="margin-top:10px;">Review assignment</button>');
-  h.push(irrResultHtml_(IA.result));
+  if (IA.step === 2) renderIrrStep2_(); else renderIrrStep1_();
+}
+
+/* ---------- Screen 1 ---------- */
+function renderIrrStep1_() {
+  const box = $('#ia-body'), ok = irrSelectable_();
+  const zones = [...new Set(ok.map(b => b.zone).filter(Boolean))].sort(), crops = [...new Set(ok.map(b => b.crop).filter(Boolean))].sort();
+  const h = [irrResultHtml_(IA.result)];
+  h.push(`<p class="meta">${ok.length} bed(s) can be irrigated on ${esc(IA.date)}${IA.hidden ? ` · ${IA.hidden} bed(s) hidden (not growing)` : ''}. Zone 5 markers are not shown.</p>`);
+  h.push(`<div class="field"><span>Quick select</span><div class="chips">
+    <button type="button" class="chip neutral" data-irr="clear">Clear selection</button>
+    ${zones.map(z => `<button type="button" class="chip neutral" data-irr="selzone" data-v="${esc(z)}">${esc(z)}</button>`).join('')}
+    ${crops.map(c => `<button type="button" class="chip neutral" data-irr="selcrop" data-v="${esc(c)}">${esc(c)}</button>`).join('')}</div></div>`);
+  const blocks = [...new Set(IA.beds.map(b => b.block))];
+  if (!blocks.length) h.push(empty('No growing beds', 'No production bed is in the Growing state, so there is nothing to irrigate.'));
+  blocks.forEach(bl => {
+    const beds = IA.beds.filter(b => b.block === bl), n = beds.filter(b => IA.sel[b.id]).length;
+    h.push(`<details data-irr-block="${esc(bl)}" ${IA.open[bl] ? 'open' : ''} style="margin:10px 0;"><summary><b>${esc(bl)}</b> · ${beds.length} growing${n ? ` · ${n} selected` : ''}</summary>
+      <div style="margin:8px 0;"><button type="button" class="chip neutral" data-irr="selblock" data-v="${esc(bl)}">Select entire ${esc(bl)}</button></div>
+      <div class="list">${beds.map(irrBedRowHtml_).join('')}</div></details>`);
+  });
+  h.push('<div id="ia-sum"></div>');
   box.innerHTML = h.join('');
+  renderIrrSel_();
+}
+
+function irrBedRowHtml_(b) {
+  const st = irrBedState_(b), c = IA.calBed[b.id];
+  const fig = c && (c.minutes != null || c.gallons != null) ? `<span class="chip neutral">Calendar: ${esc(irrPlanTxt_(c))}</span>${c.estimated ? '<span class="chip med">Estimate</span>' : ''}` : '';
+  return `<label class="item" style="display:flex;gap:10px;align-items:flex-start;cursor:${st.lock ? 'not-allowed' : 'pointer'};${st.lock ? 'opacity:.6;' : ''}">
+    <input type="checkbox" data-irr="bed" data-bed="${esc(b.id)}" ${IA.sel[b.id] ? 'checked' : ''} ${st.lock ? 'disabled' : ''} style="margin-top:4px;">
+    <div style="flex:1;min-width:0;">
+      <div class="item-top"><span class="item-title">${esc(b.id)}</span><span class="item-time">${esc(b.zone || 'zone unknown')}</span></div>
+      <p class="sub">${esc(b.cohort || 'no cohort')}${b.crop ? ' · ' + esc(b.crop) : ''}</p>
+      <div class="chips">${fig}${st.lock ? `<span class="chip crit" title="${esc(st.lock)}">${esc(st.label)}</span>` : ''}${st.advisory ? `<span class="chip med" title="${esc(st.advisory)}">ADVISORY: NOT DUE</span>` : ''}</div>
+      ${st.lock ? `<p class="sub">${esc(st.lock)}</p>` : ''}
+    </div></label>`;
+}
+
+/* Selection summary + water target. Re-rendered on selection change only (typing in a gallons box never rebuilds it). */
+function renderIrrSel_() {
+  const box = $('#ia-sum'); if (!box) return;
+  const ids = irrSelIds_();
+  if (!ids.length) { box.innerHTML = '<p class="hint" style="margin-top:12px;">Select one or more beds. VPOS groups them by irrigation zone for you.</p>'; return; }
+  const zoneN = {}; ids.forEach(id => { const b = IA.beds.find(x => x.id === id); const z = (b && b.zone) || 'zone unknown'; zoneN[z] = (zoneN[z] || 0) + 1; });
+  const rows = ids.map(id => {
+    const c = IA.calBed[id], cg = c ? irrPos_(c.gallons) : null;
+    return `<div class="item"><div class="item-top"><span class="item-title">${esc(id)}</span>${cg !== null
+      ? `<span class="item-time">${esc(irrN_(cg))} gal · calculated</span>`
+      : `<input class="input" type="number" min="0" step="any" style="max-width:110px;" data-irr-input="gal" data-bed="${esc(id)}" value="${esc(IA.gallons[id] || '')}" placeholder="gallons" aria-label="Target gallons for ${esc(id)}">`}</div></div>`;
+  }).join('');
+  box.innerHTML = `<div class="item-top" style="margin-top:16px;"><span class="item-title">${ids.length} bed(s) selected</span></div>
+    <p class="meta">${Object.keys(zoneN).sort().map(z => esc(z) + ': ' + zoneN[z]).join(' · ')}</p>
+    <div class="field"><span>Water target (gallons per bed)</span>
+      <div class="chips"><input class="input" type="number" min="0" step="any" style="max-width:120px;" data-irr-input="bulk" value="${esc(IA.bulk)}" placeholder="all beds">
+        <button type="button" class="chip neutral" data-irr="bulkapply">Apply</button>
+        <button type="button" class="chip neutral" data-irr="calfig">Use calendar figures</button></div></div>
+    <p class="hint">A calculated calendar figure is authoritative and is never overridden. A figure you enter is used only for a bed with no calculated one, and is stored as manager-entered.</p>
+    <div class="list">${rows}</div><div id="ia-guard"></div>`;
+  renderIrrGuard_();
+}
+function irrMissingGallons_() {
+  return irrSelIds_().filter(id => { const c = IA.calBed[id]; return !(c && irrPos_(c.gallons)) && !irrPos_(IA.gallons[id]); });
+}
+function renderIrrGuard_() {
+  const box = $('#ia-guard'); if (!box) return;
+  const miss = irrMissingGallons_();
+  box.innerHTML = (miss.length ? `<div class="errbox" role="alert" style="margin-top:10px;"><p>Enter target gallons for all selected beds to proceed. Missing: ${esc(miss.slice(0, 12).join(', '))}${miss.length > 12 ? ', …' : ''}</p></div>` : '') +
+    `<button class="btn btn-primary block" type="button" data-irr="next" style="margin-top:10px;" ${miss.length ? 'disabled aria-disabled="true"' : ''}>Review hydraulic grouping →</button>`;
+}
+
+/* ---------- Screen 2 ---------- */
+function irrPayload_(extra) {
+  const ids = irrSelIds_(), gallonsByBed = {}, zoneRuntimes = {};
+  ids.forEach(id => { const c = IA.calBed[id]; if (!(c && irrPos_(c.gallons)) && irrPos_(IA.gallons[id])) gallonsByBed[id] = Number(IA.gallons[id]); });
+  Object.keys(IA.zoneMin).forEach(z => { if (irrPos_(IA.zoneMin[z])) zoneRuntimes[z] = Number(IA.zoneMin[z]); });
+  const zs = (IA.preview && IA.preview.zones) || [];
+  const needAck = zs.filter(z => z.needsFlowAck);
+  const p = { date: IA.date, bedIds: ids, workerIds: irrWorkerIds_(), gallonsByBed, zoneRuntimes, flowEstimateAcknowledged: needAck.length > 0 && needAck.every(z => IA.ack[z.zoneId]) };
+  if (IA.startTime) p.startTime = IA.startTime;
+  return Object.assign(p, extra || {});
+}
+
+function renderIrrStep2_() {
+  const ids = irrSelIds_();
+  $('#ia-body').innerHTML = `<button type="button" class="btn btn-back" data-irr="back">← Back to beds</button>
+    <p class="meta" style="margin-top:8px;">${ids.length} bed(s) · ${esc(IA.date)}</p>
+    <div id="ia-prev"></div>
+    <div class="item-top" style="margin-top:16px;"><span class="item-title">Schedule and worker</span></div>
+    <label class="field"><span>Proposed start time (blank = the zone's shift window start)</span><input class="input" type="time" id="ia-start" data-irr="start" value="${esc(IA.startTime)}"></label>
+    <div class="field"><span>Assigned workers</span><div class="chips" id="ia-workers"></div></div>
+    <div id="ia-go-box"></div>`;
+  renderIrrWorkers_();
+  loadIrrPreview_();
+}
+function renderIrrWorkers_() {
+  const box = $('#ia-workers'); if (!box) return;
+  box.innerHTML = state.workers.map(w => `<button type="button" class="chip ${IA.workers[w.id] ? 'crit' : 'neutral'}" data-irr="worker" data-v="${esc(w.id)}">${esc(w.name)}</button>`).join('') || '<span class="sub">No workers loaded.</span>';
+  renderIrrGo_();
+}
+
+async function loadIrrPreview_() {
+  const seq = ++IA.prevSeq;
+  IA.prevBusy = true; IA.prevErr = null;
+  const box = $('#ia-prev'); if (box) box.innerHTML = skeleton(2);
+  renderIrrGo_();
+  try { const r = await apiCall(ACTIONS.assignIrrigation, irrPayload_({ dryRun: true }), 60000); if (seq !== IA.prevSeq) return; IA.preview = r; }
+  catch (err) { if (seq !== IA.prevSeq) return; IA.preview = null; IA.prevErr = err; }
+  IA.prevBusy = false;
+  renderIrrPrev_();
+}
+
+const irrFlowLabel_ = b => b === 'VERIFIED_BED_GPM' ? 'verified bed flow' : b === 'ZONE_METERED_FLOW' ? 'zone metered flow' : b === 'ESTIMATED_HYDRAULIC_FLOW' ? 'ESTIMATE' : '';
+const irrIsConflict_ = p => p && p.errorCode === 'SCHEDULE_CONFLICT_APPROVAL_REQUIRED';
+
+function irrZoneCardHtml_(z) {
+  const probs = ((IA.preview && IA.preview.problems) || []).filter(p => p.zoneId === z.zoneId);
+  const hard = probs.filter(p => !irrIsConflict_(p)), conflict = probs.filter(irrIsConflict_);
+  const start = z.scheduledStartTime || '';
+  const flow = z.gpm != null ? `${esc(irrN2_(z.gpm))} GPM <span class="sub">(${esc(irrFlowLabel_(z.flowBasis))})</span>` : `<span class="chip crit">MISSING_FLOW_BLOCK</span> <span class="sub">${esc(z.flowMessage || z.flowError || '')}</span>`;
+  return `<div class="item ${hard.length ? 'stripe crit' : ''}" style="margin-top:10px;">
+    <div class="item-top"><span class="item-title">${esc(z.zoneId || 'Zone unknown')}</span><span class="item-time">${esc(z.valveBox || '')}</span></div>
+    <p><b>Open (${z.openBeds.length}):</b> ${esc(z.openBeds.join(', '))}</p>
+    <p><b>Verify closed (${z.verifyClosedBeds.length}):</b> ${z.verifyClosedBeds.length ? esc(z.verifyClosedBeds.join(', ')) : 'none, this is the whole zone'}${z.flushBed ? ' · tail flush ' + esc(z.flushBed) : ''}</p>
+    <div class="sum"><div><span>Zone demand</span><b>${z.totalGallons != null ? esc(irrN_(z.totalGallons)) + ' gal' : '—'}</b></div>
+      <div><span>Effective delivery</span><b>${flow}</b></div>
+      <div><span>Calculated runtime</span><b>${esc(irrN2_(z.minutes))} min</b></div>
+      ${start ? `<div><span>Window</span><b>${esc(irrHM_(start))} → ${esc(irrHM_(z.scheduledEndTime))}</b></div>` : ''}</div>
+    <div class="chips"><span class="chip med">TIME-BASED FALLBACK (manual timer cutoff · ${esc(irrN2_(z.minutes))} min)</span>${z.basis === 'MANAGER_DURATION' ? '<span class="chip neutral">manager duration</span>' : ''}</div>
+    ${z.basis === 'MANAGER_DURATION' ? `<label class="field"><span>Duration for ${esc(z.zoneId)} (minutes)</span><input class="input" type="number" min="0" step="any" data-irr-input="zmin" data-zone="${esc(z.zoneId)}" value="${esc(IA.zoneMin[z.zoneId] || '')}"></label><button type="button" class="chip neutral" data-irr="recalc">Recalculate</button>` : ''}
+    ${z.needsFlowAck ? `<label class="item" style="display:flex;gap:8px;margin-top:8px;"><input type="checkbox" data-irr="ack" data-zone="${esc(z.zoneId)}" ${IA.ack[z.zoneId] ? 'checked' : ''}><span>Only ${z.beds.length} bed(s) of this zone are selected and not every one has a verified flow, so ${esc(irrN2_(z.gpm))} GPM is an estimate. I acknowledge the estimate.</span></label>` : ''}
+    ${conflict.map(p => `<div class="vp-alarm" role="note" style="text-align:left;margin-top:8px;"><b>⚠ Conflict at this start.</b> ${esc(irrConflictText_(p))}${p.recommendedNextStart ? ' Next open slot: ' + esc(irrHM_(p.recommendedNextStart)) + '. You will be asked to approve it when you dispatch.' : ''}</div>`).join('')}
+    ${hard.map(p => `<p class="sub" style="color:var(--crit,#b00020);">${esc(p.message)}</p>`).join('')}
+  </div>`;
+}
+
+function renderIrrPrev_() {
+  const box = $('#ia-prev'); if (!box) return;
+  if (IA.prevErr) {
+    const e = IA.prevErr, zs = e.details && e.details.zones;
+    if (e.code === 'RUNTIME_UNAVAILABLE' && zs && zs.length) {
+      box.innerHTML = `<div class="errbox" role="alert"><h3>No calculated runtime</h3><p>${esc(e.message)}</p></div>` + zs.map(z => `
+        <div class="item" style="margin-top:10px;"><div class="item-top"><span class="item-title">${esc(z.zoneId || 'Zone unknown')}</span></div><p class="sub">${esc((z.beds || []).join(', '))}</p>
+          <label class="field"><span>Duration (minutes)</span><input class="input" type="number" min="0" step="any" data-irr-input="zmin" data-zone="${esc(z.zoneId)}" value="${esc(IA.zoneMin[z.zoneId] || '')}"></label></div>`).join('') +
+        '<button type="button" class="btn block" data-irr="recalc" style="margin-top:8px;">Recalculate</button>';
+    } else box.innerHTML = `<div class="errbox" role="alert"><h3>Cannot plan this irrigation</h3><p>${esc(e.message)}</p><button class="btn" type="button" data-irr="recalc">Try again</button></div>`;
+    renderIrrGo_(); return;
+  }
+  const r = IA.preview; if (!r) { box.innerHTML = ''; renderIrrGo_(); return; }
+  const other = (r.problems || []).filter(p => !p.zoneId);
+  box.innerHTML = (r.excludedBeds && r.excludedBeds.length ? `<p class="hint">Not irrigated (marker beds): ${esc(r.excludedBeds.map(x => x.bedId).join(', '))}</p>` : '') +
+    ((r.ignoredGallons || []).length ? `<p class="hint">Entered gallons ignored where a calculated figure exists: ${esc(r.ignoredGallons.map(x => x.bedId).join(', '))}</p>` : '') +
+    (r.hydraulicState && r.hydraulicState !== 'ENGINEER_APPROVED' ? `<p class="hint">Hydraulic limits are ${esc(r.hydraulicState)}: pump and mainline limits are advisory until an engineer approves them. Live water start stays blocked until then.</p>` : '') +
+    (r.zones || []).map(irrZoneCardHtml_).join('') + other.map(p => `<div class="errbox" role="alert"><p>${esc(p.message)}</p></div>`).join('');
+  renderIrrGo_();
+}
+
+function irrCanDispatch_() {
+  const r = IA.preview; if (IA.prevBusy || !r || IA.prevErr) return false;
+  if (!irrWorkerIds_().length) return false;
+  if ((r.problems || []).some(p => !irrIsConflict_(p))) return false;
+  if ((r.zones || []).some(z => z.gpm == null)) return false;
+  return (r.zones || []).filter(z => z.needsFlowAck).every(z => IA.ack[z.zoneId]);
+}
+function renderIrrGo_() {
+  const box = $('#ia-go-box'); if (!box) return;
+  const hint = !irrWorkerIds_().length ? '<p class="hint">Choose at least one worker.</p>' : '';
+  box.innerHTML = hint + `<button class="btn btn-primary block" type="button" data-irr="dispatch" style="margin-top:10px;" ${irrCanDispatch_() ? '' : 'disabled aria-disabled="true"'}>Validate &amp; Dispatch ACT_031</button>`;
+}
+
+/* ---------- dispatch + Screen 3 (conflict approval) ---------- */
+function irrDispatchConfirm_() {
+  const r = IA.preview; if (!r || !irrCanDispatch_()) return;
+  const body = `<p class="meta">${esc(IA.date)} · workers: ${esc(irrWorkerIds_().map(workerName).join(', '))}</p>` +
+    '<ul>' + r.zones.map(z => `<li>${esc(z.zoneId)}: ${z.beds.length} bed(s), ${esc(irrN2_(z.minutes))} min, ${esc(irrN2_(z.gpm))} GPM${z.scheduledStartTime ? ', ' + esc(irrHM_(z.scheduledStartTime)) + ' → ' + esc(irrHM_(z.scheduledEndTime)) : ''}</li>`).join('') + '</ul>' +
+    '<p class="hint">The server checks the whole window again against the pump, the mainline and every other irrigation reservation. Nothing is created unless every zone passes.</p>';
+  openSheet({ title: 'Dispatch irrigation', body, actions: [{ label: 'Validate & Dispatch ACT_031', primary: true, progress: 'Validating and dispatching…',
+    done: res => (res && res.conflictOpened) ? '' : 'Irrigation dispatched. The authorization for each zone is shown on this screen.', run: () => irrRunDispatch_({}) }] });
+}
+async function irrRunDispatch_(extra) {
+  try {
+    const r = await apiCall(ACTIONS.assignIrrigation, irrPayload_(extra), 60000);
+    IA.result = r; IA.step = 1; IA.sel = {}; IA.gallons = {}; IA.preview = null; IA.ack = {}; IA.zoneMin = {};
+    renderIrrAssign();
+    return r;
+  } catch (err) {
+    if (err && err.code === 'SCHEDULE_CONFLICT_APPROVAL_REQUIRED') { irrOpenConflict_(err); return { conflictOpened: true }; }
+    throw err;
+  }
+}
+function irrConflictText_(p) {
+  const d = p.detail || {}, ov = (d.overlaps || []).map(o => `${o.zoneId || 'another zone'} (${irrN2_(o.gpm)} GPM) is already scheduled ${irrHM_(o.startIso)} → ${o.endIso ? irrHM_(o.endIso) : 'until it is closed'}`).join('; ');
+  if (d.conflictCode === 'PUMP_CAPACITY_EXCEEDED') return `Pump operating-point limit exceeded: ${ov || 'other irrigation is running'}. Adding ${p.zoneId} (${irrN2_(d.candidateGpm)} GPM) reaches ${irrN2_(d.peakGpm)} GPM, above the ${irrN2_(d.pumpLimitGpm)} GPM limit${d.velocityFtPerSec ? ` (mainline ${irrN2_(d.velocityFtPerSec)} ft/s)` : ''}.`;
+  if (d.conflictCode === 'MAINLINE_VELOCITY_EXCEEDED') return `Mainline velocity limit exceeded: ${ov || 'other irrigation is running'}. Adding ${p.zoneId} (${irrN2_(d.candidateGpm)} GPM) reaches ${irrN2_(d.peakGpm)} GPM, which runs the mainline at ${irrN2_(d.velocityFtPerSec)} ft/s, above ${irrN2_(d.velocityLimitFps)} ft/s.`;
+  if (d.conflictCode === 'IRRIGATION_ZONE_BUSY') return `${p.zoneId} is already reserved by another irrigation operation during that time${ov ? ': ' + ov : ''}.`;
+  return p.message || 'The requested start conflicts with other irrigation.';
+}
+function irrOpenConflict_(err) {
+  const probs = ((err.details && err.details.problems) || []).filter(irrIsConflict_);
+  const latest = probs.map(p => p.recommendedNextStart).filter(Boolean).sort((a, b) => Date.parse(b) - Date.parse(a))[0] || err.details && err.details.recommendedNextStart || '';
+  const blocks = probs.map(p => { const d = p.detail || {}, beds = ((IA.preview && IA.preview.zones) || []).filter(z => z.zoneId === p.zoneId).map(z => z.beds.join(', '))[0] || '';
+    return `<div class="item stripe crit" style="margin-top:8px;"><div class="item-top"><span class="item-title">Affected zone: ${esc(p.zoneId)}</span><span class="item-time">${esc(beds)}</span></div>
+      <p><b>Your proposed window:</b> ${esc(IA.date)} · ${esc(irrHM_(d.requestedStartIso))} → ${esc(irrHM_(d.requestedEndIso))} (${esc(irrN2_(d.durationMinutes))} min)</p>
+      <p><b>Conflict reason:</b> ${esc(irrConflictText_(p))}</p>
+      <p><b>Next open slot:</b> ${esc(irrHM_(p.recommendedNextStart))} → ${esc(irrHM_(new Date(Date.parse(p.recommendedNextStart) + Math.round(Number(d.durationMinutes || 0) * 60000)).toISOString()))}</p></div>`; }).join('');
+  openSheet({ title: '⚠ Irrigation schedule and hydraulic conflict', body: (blocks || `<p>${esc(err.message)}</p>`) +
+    '<p class="hint">VPOS never changes your date or start time by itself. Nothing has been dispatched. Approving the recommended slot is logged with your name and the time.</p>',
+    actions: [
+      { label: latest ? 'Approve recommended slot (' + irrHM_(latest) + ') & dispatch' : 'Approve', primary: true, disabled: !latest, progress: 'Dispatching at the approved slot…',
+        done: res => (res && res.conflictOpened) ? '' : 'Irrigation dispatched at the approved start. The approval is logged.',
+        run: () => irrRunDispatch_({ alternativeSlotApproved: true, approvedStartTime: latest }) },
+      { label: 'Pick a different time', keep: true, done: 'Choose a new start time on the schedule bar.',
+        run: () => { $('#sheet').close(); setTimeout(() => { const t = $('#ia-start'); if (t) t.focus(); }, 60); return {}; } }
+    ] });
 }
 
 function irrResultHtml_(r) {
   if (!r) return '';
-  const auth = r.authorization || [], failed = r.failed || [], skipped = r.skipped || [];
+  const auth = r.authorization || [], failed = r.failed || [], skipped = r.skipped || [], ops = r.zoneOperations || [];
   let h = '<div class="item-top" style="margin-top:16px;"><span class="item-title">Result</span></div>';
   h += `<p class="meta">${esc(r.created || 0)} session(s) created</p>`;
+  if (ops.length) h += '<div class="list">' + ops.map(o => `<div class="item"><div class="item-top"><span class="item-title">${esc(o.zoneId)} · ${esc(o.operationId)}</span><span class="item-time">${esc(irrHM_(o.scheduledStartTime))}</span></div>
+      <div class="chips"><span class="chip neutral">${esc(irrN2_(o.minutes))} min</span>${o.gpm != null ? `<span class="chip neutral">${esc(irrN2_(o.gpm))} GPM</span>` : ''}<span class="chip med">Time-based cutoff</span></div>
+      <p class="sub">Beds: ${esc((o.beds || []).join(', '))}</p></div>`).join('') + '</div>';
   if (auth.length) h += '<div class="list">' + auth.map(a => `
     <div class="item"><div class="item-top"><span class="item-title">${esc(a.bedId)}</span><span class="item-time">${esc(a.basis === 'SYSTEM_CALCULATED' ? 'calculated' : a.basis === 'MANAGER_DURATION' ? 'manager duration' : (a.basis || ''))}</span></div>
       <div class="chips"><span class="chip neutral">${esc(irrN_(a.minutes))} min</span>${(a.flags || []).map(f => `<span class="chip med">${esc(f)}</span>`).join('')}</div></div>`).join('') + '</div>';
@@ -2704,36 +2926,6 @@ function irrResultHtml_(r) {
     <div class="item stripe crit"><div class="item-top"><span class="item-title">${esc(f.bedId || '')}</span></div><p>${esc(irrDetailText_(f.detail))}</p></div>`).join('') + '</div>';
   h += advisoryHtml(r);
   return h;
-}
-
-function irrAssignPayload_() {
-  const bedIds = Object.keys(IA.sel).filter(b => IA.sel[b]);
-  IA.extra.split(',').map(s => s.trim().toUpperCase()).filter(Boolean).forEach(b => { if (bedIds.indexOf(b) < 0) bedIds.push(b); });
-  const p = { cohortId: IA.cohortId, date: IA.date, bedIds, workerIds: Object.keys(IA.workers).filter(w => IA.workers[w]) };
-  const m = Number(IA.authMinutes);
-  if (IA.authMinutes !== '' && m > 0) p.runtimeMinutes = m;
-  return p;
-}
-
-function irrAssignReview() {
-  const p = irrAssignPayload_();
-  if (!p.cohortId && !p.bedIds.length) { toast('Choose a cohort or enter a bed.'); return; }
-  if (!p.bedIds.length) { toast('Choose at least one bed.'); return; }
-  if (!p.workerIds.length) { toast('Choose at least one worker.'); return; }
-  const item = irrAssignItem_();
-  const lines = p.bedIds.map(b => {
-    const row = item && (item.beds || []).find(x => x.bedId === b);
-    return `<li>${esc(b)}: ${row ? 'calendar ' + esc(irrPlanTxt_(row)) : 'not on the calendar, server will check the off-calendar figure'}</li>`;
-  }).join('');
-  const body = `<p class="meta">${esc(p.cohortId || 'No cohort')} · ${esc(p.date)}</p>
-    <p class="sub">Workers: ${esc(p.workerIds.map(workerName).join(', '))}</p>
-    <ul>${lines}</ul>
-    <p class="hint">The calendar figures are shown for reference. The server authorizes each bed when you assign, and it refuses the whole request if any bed fails.</p>`;
-  openSheet({ title: 'Assign irrigation', body, actions: [{
-    label: 'Assign irrigation', primary: true, progress: 'Assigning irrigation…',
-    done: 'Irrigation assigned. The authorization for each bed is shown on this screen.',
-    run: async () => { const r = await apiCall(ACTIONS.assignIrrigation, p, 60000); IA.result = r; renderIrrAssign(); return r; }
-  }] });
 }
 
 /* ----- lifecycle monitor ----- */
@@ -2792,20 +2984,38 @@ function renderIrrMonitor() {
 }
 
 /* ----- irrigation events (separate from the main data-act switch) ----- */
+function irrSelectWhere_(fn) { irrSelectable_().forEach(b => { if (fn(b)) IA.sel[b.id] = true; }); renderIrrStep1_(); }
 document.addEventListener('change', e => {
   const t = e.target.closest('[data-irr]'); if (!t) return;
-  if (t.dataset.irr === 'date') { IA.date = t.value; IA.cohortId = ''; IA.sel = {}; IA.result = null; loadIrrAssign(); }
-  else if (t.dataset.irr === 'cohort') { IA.cohortId = t.value; IA.sel = {}; IA.result = null; renderIrrAssign(); }
-  else if (t.dataset.irr === 'bed') { IA.sel[t.dataset.bed] = t.checked; }
+  const k = t.dataset.irr;
+  if (k === 'date') { IA.date = t.value; IA.sel = {}; IA.gallons = {}; IA.result = null; loadIrrAssign(); }
+  else if (k === 'bed') { IA.sel[t.dataset.bed] = t.checked; renderIrrSel_(); }
+  else if (k === 'start') { IA.startTime = t.value; loadIrrPreview_(); }
+  else if (k === 'ack') { IA.ack[t.dataset.zone] = t.checked; renderIrrPrev_(); }
 });
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-irr]'); if (!t || t.tagName !== 'BUTTON') return;
-  else if (t.dataset.irr === 'worker') { IA.workers[t.dataset.v] = !IA.workers[t.dataset.v]; renderIrrAssign(); }
+  const k = t.dataset.irr, v = t.dataset.v;
+  if (k === 'worker') { IA.workers[v] = !IA.workers[v]; renderIrrWorkers_(); }
+  else if (k === 'clear') { IA.sel = {}; renderIrrStep1_(); }
+  else if (k === 'selblock') irrSelectWhere_(b => b.block === v);
+  else if (k === 'selzone') irrSelectWhere_(b => b.zone === v);
+  else if (k === 'selcrop') irrSelectWhere_(b => b.crop === v);
+  else if (k === 'bulkapply') { if (irrPos_(IA.bulk)) { irrSelIds_().forEach(id => { const c = IA.calBed[id]; if (!(c && irrPos_(c.gallons))) IA.gallons[id] = IA.bulk; }); renderIrrSel_(); } else toast('Enter a gallons figure above zero first.'); }
+  else if (k === 'calfig') { IA.gallons = {}; IA.bulk = ''; renderIrrSel_(); }
+  else if (k === 'next') { if (irrMissingGallons_().length) return; IA.step = 2; IA.preview = null; renderIrrAssign(); window.scrollTo(0, 0); }
+  else if (k === 'back') { IA.step = 1; IA.prevSeq++; renderIrrAssign(); }
+  else if (k === 'recalc') loadIrrPreview_();
+  else if (k === 'dispatch') irrDispatchConfirm_();
 });
 document.addEventListener('input', e => {
   const t = e.target.closest('[data-irr-input]'); if (!t) return;
-  IA[t.dataset.irrInput] = t.value;
+  const k = t.dataset.irrInput;
+  if (k === 'gal') { IA.gallons[t.dataset.bed] = t.value; renderIrrGuard_(); }
+  else if (k === 'bulk') IA.bulk = t.value;
+  else if (k === 'zmin') IA.zoneMin[t.dataset.zone] = t.value;
 });
+document.addEventListener('toggle', e => { const d = e.target; if (d && d.dataset && d.dataset.irrBlock) IA.open[d.dataset.irrBlock] = d.open; }, true);
 
 document.addEventListener('click', e => {
   const t = e.target.closest('[data-act]'); if (!t) return;
@@ -2815,7 +3025,6 @@ document.addEventListener('click', e => {
     case 'logout': logout(); break;
     case 'refresh': (LOADERS[ui.view] || (() => {}))(); break;
     case 'nav': switchView(t.dataset.view); break;
-    case 'irr-assign-review': irrAssignReview(); break;
     case 'irr-filter': IM.filter = t.dataset.f; renderIrrMonitor(); break;
     case 'more': setMore_($('#more-panel').hidden); break;
     case 'back': switchView('view-board'); break;
@@ -3191,5 +3400,171 @@ document.addEventListener('click', async e => {
 
 if (!restoreSession()) switchView('view-login');
 </script>
+<!-- ===== VPOS inline step-up verification (shared block; identical in every app) =====
+     requestStepUpVerification(options) asks an Engineer (or Manager) for their ID and PIN on the current screen, adds
+     verifier_user_id + verifier_pin to the request, and leaves the signed-in session exactly as it was.
+     It never reads or writes localStorage / sessionStorage and never touches the session token.
+
+     options:
+       requiredRole  'Engineer' | 'Manager'  (Manager also accepts Founder)
+       sessionRole   the signed-in user's role as the app knows it
+       sessionName   optional, shown as "You stay signed in as ..."
+       actionLabel   short title, e.g. 'Approve hydraulic baseline'
+       summary       one sentence, e.g. 'Approve 150 GPM pump capacity and a 4.026 in mainline.'
+       call(creds)   the app's own API call. creds is null (no step-up needed) or { verifier_user_id, verifier_pin }.
+                     Merge creds into the existing payload. May throw (error.code) or return { ok:false, code } like the worker app does.
+     Resolves with whatever call() returned once it succeeds. Rejects with code STEPUP_CANCELLED if the person cancels
+     (use VposStepUp.isCancel(err) to ignore it quietly). Any other failure is passed through unchanged. -->
+<style>
+dialog.vsu{border:1px solid #c9d1cc;border-radius:10px;padding:0;width:min(420px,calc(100vw - 24px));max-width:none;background:#fff;color:#1c2823;font:inherit;box-shadow:0 12px 40px rgba(0,0,0,.28)}
+dialog.vsu::backdrop{background:rgba(18,26,22,.55)}
+.vsu-in{padding:18px 18px 16px;display:flex;flex-direction:column;gap:12px}
+.vsu-badge{align-self:flex-start;font-size:12.5px;font-weight:700;padding:4px 10px;border-radius:999px;background:#fdf0cf;color:#5f4300;border:1px solid #e3c36a}
+.vsu-title{margin:0;font-size:17px;font-weight:700;line-height:1.3}
+.vsu-sum{margin:0;font-size:14px;line-height:1.45;color:#3a4741;max-width:60ch}
+.vsu-f{display:flex;flex-direction:column;gap:5px;font-size:13.5px;font-weight:600}
+.vsu-f input{font:inherit;font-weight:400;font-size:16px;height:44px;padding:0 12px;border:1px solid #8b9791;border-radius:8px;background:#fff;color:inherit;box-sizing:border-box;width:100%}
+.vsu-f input:focus-visible,.vsu-btn:focus-visible{outline:3px solid #2b6cb0;outline-offset:2px}
+.vsu-err{margin:0;min-height:1.3em;font-size:13.5px;font-weight:600;color:#a3170f}
+.vsu-note{margin:0;font-size:12.5px;color:#55625b}
+.vsu-bar{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.vsu-btn{font:inherit;font-weight:700;font-size:15px;min-height:44px;padding:0 16px;border-radius:8px;border:1px solid #2d3b34;cursor:pointer}
+.vsu-btn.go{background:#24382e;color:#fff}
+.vsu-btn.no{background:#fff;color:#24382e}
+.vsu-btn[disabled]{opacity:.55;cursor:default}
+@media (prefers-color-scheme:dark){
+  dialog.vsu{background:#1d2622;color:#e8eeea;border-color:#46544d}
+  .vsu-sum{color:#c3cdc7}.vsu-note{color:#a5b1aa}.vsu-err{color:#ff9a90}
+  .vsu-badge{background:#4a3a0e;color:#ffe2a0;border-color:#8a6d1c}
+  .vsu-f input{background:#141b18;border-color:#6d7b74;color:#e8eeea}
+  .vsu-btn{border-color:#9db0a6}.vsu-btn.go{background:#d9eadf;color:#12201a}.vsu-btn.no{background:transparent;color:#e8eeea}
+}
+@media (max-width:480px){.vsu-bar{flex-direction:column-reverse}.vsu-btn{width:100%}}
+</style>
+<script>
+(function () {
+  if (window.VposStepUp) return;
+  var STEP = { STEPUP_REQUIRED: 1, STEPUP_FAILED: 1, STEPUP_LOCKED: 1, STEPUP_ROLE_INVALID: 1 };   // refusals that keep the modal open
+  var lastVerifierId = '';          // in memory only, for this page load. The PIN is never kept.
+
+  function roleOk(sessionRole, need) {
+    var s = String(sessionRole || '').trim().toLowerCase(), n = String(need || '').trim().toLowerCase();
+    if (!s) return false;
+    return n === 'manager' ? (s === 'manager' || s === 'founder') : s === n;
+  }
+  function stepErr(code, message) { var e = new Error(message || 'Verification cancelled.'); e.code = code; return e; }
+
+  /* Runs the app's call once and sorts the outcome: success, a step-up refusal, or some other failure. */
+  async function attempt(call, creds) {
+    try {
+      var res = await call(creds);
+      if (res && res.ok === false) return { failed: true, code: String(res.code || ''), message: String(res.error || res.message || ''), res: res };
+      return { failed: false, res: res };
+    } catch (e) {
+      return { failed: true, code: String(e && e.code || ''), message: String(e && e.message || ''), err: e };
+    }
+  }
+  function passThrough(a) { if (a.err) throw a.err; return a.res; }
+
+  function needLabel(need) { return String(need).toLowerCase() === 'manager' ? 'Manager' : 'Engineer'; }
+
+  async function request(opts) {
+    opts = opts || {};
+    var need = needLabel(opts.requiredRole);
+    var first = null;
+    if (roleOk(opts.sessionRole, need)) {
+      var a = await attempt(opts.call, null);
+      if (!a.failed) return a.res;
+      if (!STEP[a.code]) return passThrough(a);          // a normal refusal: not our business
+      first = a;                                          // server says a step-up is needed after all (role changed): ask now
+    }
+    return openModal(opts, need, first);
+  }
+
+  var dlg = null, els = null, active = null;
+  function build() {
+    dlg = document.createElement('dialog');
+    dlg.className = 'vsu';
+    dlg.setAttribute('aria-labelledby', 'vsuTitle');
+    dlg.innerHTML =
+      '<div class="vsu-in">' +
+      '<span class="vsu-badge" id="vsuBadge"></span>' +
+      '<h2 class="vsu-title" id="vsuTitle"></h2>' +
+      '<p class="vsu-sum" id="vsuSum"></p>' +
+      '<label class="vsu-f"><span id="vsuIdLbl"></span><input id="vsuId" type="text" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false"></label>' +
+      '<label class="vsu-f"><span>PIN</span><input id="vsuPin" type="password" inputmode="numeric" autocomplete="new-password" maxlength="12"></label>' +
+      '<p class="vsu-err" id="vsuErr" role="alert" aria-live="assertive"></p>' +
+      '<p class="vsu-note" id="vsuNote"></p>' +
+      '<div class="vsu-bar"><button type="button" class="vsu-btn no" id="vsuNo">Cancel</button><button type="button" class="vsu-btn go" id="vsuGo">Verify and continue</button></div>' +
+      '</div>';
+    document.body.appendChild(dlg);
+    els = { badge: dlg.querySelector('#vsuBadge'), title: dlg.querySelector('#vsuTitle'), sum: dlg.querySelector('#vsuSum'), idLbl: dlg.querySelector('#vsuIdLbl'),
+            id: dlg.querySelector('#vsuId'), pin: dlg.querySelector('#vsuPin'), err: dlg.querySelector('#vsuErr'), note: dlg.querySelector('#vsuNote'),
+            no: dlg.querySelector('#vsuNo'), go: dlg.querySelector('#vsuGo') };
+    els.go.addEventListener('click', submit);
+    els.no.addEventListener('click', function () { finish('cancel'); });
+    dlg.addEventListener('keydown', function (ev) { if (ev.key === 'Enter' && ev.target && ev.target.tagName === 'INPUT') { ev.preventDefault(); submit(); } });
+    dlg.addEventListener('cancel', function (ev) { ev.preventDefault(); if (!active.busy) finish('cancel'); });   // Escape
+  }
+
+  function setBusy(on) {
+    active.busy = on;
+    els.go.disabled = on; els.no.disabled = on; els.id.disabled = on; els.pin.disabled = on;
+    els.go.textContent = on ? 'Verifying\u2026' : 'Verify and continue';
+  }
+  function showError(msg) { els.err.textContent = msg || ''; }
+
+  function openModal(opts, need, first) {
+    return new Promise(function (resolve, reject) {
+      if (!dlg) build();
+      if (active) { reject(stepErr('STEPUP_BUSY', 'A verification is already open.')); return; }
+      active = { opts: opts, need: need, resolve: resolve, reject: reject, busy: false };
+      els.badge.textContent = need + ' verification required';
+      els.title.textContent = opts.actionLabel || (need + ' sign-off');
+      els.sum.textContent = opts.summary || '';
+      els.sum.style.display = opts.summary ? '' : 'none';
+      els.idLbl.textContent = need + ' ID';
+      els.id.value = lastVerifierId; els.pin.value = '';
+      els.note.textContent = (opts.sessionName ? 'You stay signed in as ' + opts.sessionName + '. ' : 'You stay signed in. ') + 'This ID and PIN are used for this one action only.';
+      showError(first && first.message ? first.message : '');
+      setBusy(false);
+      if (!dlg.open) dlg.showModal();
+      (els.id.value ? els.pin : els.id).focus();
+    });
+  }
+
+  async function submit() {
+    if (!active || active.busy) return;
+    var id = els.id.value.trim(), pin = els.pin.value;
+    if (!id || !pin) { showError('Enter the ' + active.need + ' ID and PIN.'); (id ? els.pin : els.id).focus(); return; }
+    showError(''); setBusy(true);
+    var a = await attempt(active.opts.call, { verifier_user_id: id, verifier_pin: pin });
+    els.pin.value = '';                                   // the PIN never outlives the attempt
+    if (!a.failed) { lastVerifierId = id; finish('ok', a); return; }
+    if (STEP[a.code]) {                                   // wrong ID/PIN, locked, wrong role: stay here and let them retry
+      setBusy(false); showError(a.message || 'That ID or PIN was not accepted.'); els.pin.focus(); return;
+    }
+    finish('other', a);                                   // the verifier was fine but the action itself was refused: close and show the app's own error
+  }
+
+  function finish(kind, a) {
+    var cur = active; active = null;
+    els.pin.value = ''; showError('');
+    if (dlg.open) dlg.close();
+    if (kind === 'ok') cur.resolve(a.res);
+    else if (kind === 'other') { if (a.err) cur.reject(a.err); else cur.resolve(a.res); }
+    else cur.reject(stepErr('STEPUP_CANCELLED', 'Verification cancelled.'));
+  }
+
+  window.VposStepUp = {
+    request: request,
+    needsStepUp: function (sessionRole, requiredRole) { return !roleOk(sessionRole, needLabel(requiredRole)); },
+    isCancel: function (e) { return !!e && e.code === 'STEPUP_CANCELLED'; }
+  };
+  window.requestStepUpVerification = request;
+})();
+</script>
+<!-- ===== end VPOS inline step-up verification ===== -->
+
 </body>
 </html>
