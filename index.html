@@ -2940,6 +2940,56 @@ const IRR_FILTERS_ = [
   ['overrun', 'Overrun', r => !!r.overrunFlag],
   ['completed', 'Completed', r => r.sessionStatus === 'COMPLETED']
 ];
+/* Post-irrigation check, early stop, gallons and additional-water requests, joined to each run by Session_ID (read-only). */
+const IMX = { map: {}, req: {}, at: 0, busy: false };
+function irrXReq_(d) {
+  const t = String(d || ''), pick = k => { const m = t.match(new RegExp(k + '=([^;]*)')); return m ? m[1].trim() : ''; };
+  const i = t.indexOf('observations=');
+  return { reason: pick('reason'), obs: i >= 0 ? t.slice(i + 13).trim() : '', originalGallons: pick('originalGallons') };
+}
+async function irrInspLoad_() {
+  if (IMX.busy || Date.now() - IMX.at < 20000) return;
+  IMX.busy = true;
+  try {
+    const hist = await apiCall('get-activity-history', { dateRange: { start: new Date(Date.now() - 14 * 86400000).toISOString(), end: new Date(Date.now() + 86400000).toISOString() }, filters: { activityName: 'Irrigation' } }, 60000);
+    IMX.map = {};
+    (Array.isArray(hist) ? hist : []).forEach(x => { const sid = String(x.Session_ID || '').trim(); if (sid && String(x.Activity_Name || '').trim() === 'Irrigation') IMX.map[sid] = x; });
+    const q = await apiCall('get-daily-queue', {}, 30000);
+    IMX.req = {};
+    ((q && q.attention) || []).forEach(it => { const d = String(it.detail || ''); if (d.indexOf('[SUPPLEMENTAL_WATER]') !== 0) return; const m = d.match(/sessionId=([^;]*)/); if (m) IMX.req[m[1].trim()] = irrXReq_(d); });
+  } catch (e) { /* keep what was loaded; the monitor still shows the water facts */ }
+  IMX.at = Date.now(); IMX.busy = false;
+  renderIrrMonitor();
+}
+function irrInspChips_(r) {
+  const sid = String(r.sessionId || ''), x = IMX.map[sid], q = IMX.req[sid];
+  let h = '';
+  if (x) {
+    const f = String(x.Inspection_Findings || '');
+    if (!f) h += '<span class="chip neutral">Post-irrigation check not recorded</span>';
+    if (/Far end reached: NO/i.test(f)) h += '<span class="chip med">Far end not reached</span>';
+    const d = /Distribution: (POOR|UNEVEN)/i.exec(f); if (d) h += '<span class="chip med">Distribution ' + d[1].toLowerCase() + '</span>';
+    if (/Leaks: YES/i.test(f)) h += '<span class="chip crit">Leak seen</span>';
+    if (/Blockages: YES/i.test(f)) h += '<span class="chip crit">Blockage seen</span>';
+    const hyd = Number(r.hydraulicRuntimeMinutes), auth = Number(x.Authorized_Runtime_Minutes);
+    if (String(r.waterFlowStatus || '').toUpperCase() === 'CLOSED' && isFinite(hyd) && isFinite(auth) && auth > 0 && hyd < auth - 1) h += '<span class="chip med">Stopped early</span>';
+  }
+  if (q) h += '<span class="chip crit">Additional water requested</span>';
+  return h;
+}
+function irrInspDetail_(r) {
+  const sid = String(r.sessionId || ''), x = IMX.map[sid], q = IMX.req[sid];
+  let h = '';
+  if (x) {
+    const f = String(x.Inspection_Findings || '').trim(), n = String(x.Inspection_Notes || '').trim();
+    h += '<p class="sub"><b>Post-irrigation check:</b> ' + esc(f || 'not recorded') + '</p>';
+    if (n) h += '<p class="sub"><b>Inspection notes:</b> ' + esc(n) + '</p>';
+    if (x.Actual_Gallons_Applied !== '' && x.Actual_Gallons_Applied != null) h += '<p class="sub">Gallons: ' + esc(x.Actual_Gallons_Applied) + ' applied · ' + esc(x.Calculated_Gallons || '—') + ' calculated (estimate) · variance ' + esc(x.Gallons_Variance || '—') + '</p>';
+  }
+  if (q) h += '<p class="sub"><b>Additional water requested:</b> ' + esc(q.reason || '—') + (q.obs ? ' · observations: ' + esc(q.obs) : '') + '. Not approved yet. Approve it in the Board\'s irrigation runs screen, which creates a new run.</p>';
+  return h;
+}
+
 async function loadIrrMonitor() {
   const box = $('#im-list');
   box.innerHTML = skeleton(4);
@@ -2966,7 +3016,8 @@ function renderIrrMonitor() {
   }).join('');
   const fn = (IRR_FILTERS_.find(f => f[0] === IM.filter) || IRR_FILTERS_[0])[2];
   const rows = IM.rows.filter(fn);
-  const note = '<p class="hint">Inspection results are saved in the activity notes and are not shown on this dashboard. Closure times are worker-reported unless marked equipment-verified.</p>';
+  if (Date.now() - IMX.at >= 20000 && !IMX.busy) irrInspLoad_();
+  const note = '<p class="hint">Post-irrigation check results and additional-water requests are shown on each run. Closure times are worker-reported unless marked equipment-verified.</p>';
   if (!rows.length) { $('#im-list').innerHTML = note + empty('No irrigation runs here', 'Nothing matches this filter in the last 14 days.'); return; }
   $('#im-list').innerHTML = note + '<div class="list">' + rows.map(r => `
     <div class="item ${r.cutoffOverdue ? 'stripe crit' : ''}">
@@ -2976,9 +3027,11 @@ function renderIrrMonitor() {
         <span class="chip ${r.cutoffOverdue ? 'crit' : 'neutral'}">${esc(irrRowWater_(r))}</span>
         <span class="chip neutral">Activity: ${esc(String(r.sessionStatus || '').toLowerCase())}</span>
         ${r.overrunFlag ? `<span class="chip med">Overrun ${esc(irrN_(r.overrunSeconds))} s</span>` : ''}
+        ${irrInspChips_(r)}
         <span class="chip neutral">${r.cutoffMethod === 'AUTOMATIC_ZONE_SOLENOID' ? 'Automatic cutoff' : 'Manual cutoff alert'}</span>
       </div>
       <p class="sub">Labor ${esc(irrN_(r.workerLaborMinutes))} min (worker activity) · Hydraulic ${esc(irrN_(r.hydraulicRuntimeMinutes))} min (water flow)</p>
+      ${irrInspDetail_(r)}
       <p class="sub">Cutoff ${esc(irrT_(r.authorizedCutoffAt))}${r.physicalClosureConfirmedAt ? ' · closed ' + esc(irrT_(r.physicalClosureConfirmedAt)) + ' (' + (r.closureVerification === 'INDEPENDENTLY_VERIFIED' ? 'equipment-verified' : 'worker-reported, not sensor-verified') + ')' : ''}</p>
     </div>`).join('') + '</div>';
 }
