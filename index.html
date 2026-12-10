@@ -735,6 +735,7 @@ const ACTIONS = {
   reassignSession: 'reassign-session',
   closeAndNew: 'close-and-new-session',
   unassignSessions: 'unassign-sessions',   // exists in Code_main.gs (ranch_aab uses it): clears a dispatch the worker has not started
+  waterDirective: 'water-directive', managerWaterState: 'get-manager-irrigation-water-state',   // manager Pause / Resume / Stop / Cancel of the water (IrrigationWaterDirectives.gs)
   closeSession: 'close-session',           // names assumed: closes a started session with no replacement. Needs a server route (see openCloseSession)
   verifyHarvestReady: 'verify-harvest-ready',
   verifyHarvestComplete: 'verify-harvest-complete', // RETIRED server-side (returns USE_TERMINATE_COHORT); no longer called
@@ -1134,6 +1135,8 @@ function normSession(s) {
     resumeTimes: splitListLocal_(g(s, 'resumeTimes')),
     pauseReasons: splitListLocal_(g(s, 'pauseReasons')),
     reassignedFrom: g(s, 'reassignedFrom') || '',
+    waterStatus: String(g(s, 'waterFlowStatus') || '').toUpperCase(), waterDirective: String(g(s, 'waterDirective') || '').toUpperCase(),
+    waterDirectiveReason: g(s, 'waterDirectiveReason') || '', waterDirectiveAt: g(s, 'waterDirectiveAt') || '', waterPausedAt: g(s, 'waterPausedAt') || '',
     // FIX (bug 5): the board only ever showed the bare task-name label (e.g. "Mulching"),
     // same root cause as bug 2 in the Activity History tab - ACTIVITY_REFERENCE.Description
     // was joined server-side for get-activity-history but not for get-manager-board. Now
@@ -1201,6 +1204,7 @@ function renderBoard() {
     return `<div class="sc-acts">
       <button class="sc-btn solid" data-act="reassign" data-i="${i}" type="button">${BIC.shuffle}Reassign</button>
       <button class="sc-btn outline" data-act="close-session" data-i="${i}" type="button">${BIC.trash}${assigned ? 'Clear assignment' : 'Close session'}</button>
+      ${/^irrigation$/i.test(String(s.task || '').trim()) ? `<button class="sc-btn outline" data-act="water-control" data-sid="${esc(s.id)}" type="button" style="flex-basis:100%">${BIC.drop}Water control</button>` : ''}
     </div>`;
   };
   box.innerHTML = groups.map(grp => {
@@ -1219,6 +1223,7 @@ function renderBoard() {
       const lastPause = s.pauseTimes[s.pauseTimes.length - 1], lastReason = s.pauseReasons[s.pauseReasons.length - 1];
       const c = [];
       if (stillPaused && lastPause) c.push(`<span class="pill hot sm">Paused${lastReason ? ': ' + esc(lastReason) : ''}, since ${esc(fmtTime(lastPause))} (${esc(elapsedText(lastPause))} and counting)</span>`);
+      c.push(...waterChips_(s));
       if (s.reassignedFrom) c.push(`<span class="pill blue sm">Reassigned from ${esc(workerName(s.reassignedFrom))} to ${esc(s.worker)}</span>`);
       return c.length ? `<div class="sc-chips">${c.join('')}</div>` : '';
     };
@@ -2599,6 +2604,104 @@ async function openReassign(i) {
     ]
   });
 }
+/* ----- Manager water control: Cancel / Pause / Resume / Stop (server: IrrigationWaterDirectives.gs) -----
+   Automatic controller dispatch is OFF. A tap here is an ORDER, not a valve action. The water state and the water clock change only when a person
+   physically operates the valve and confirms it. Cancel (water never started) is the one immediate action. */
+const WDIR_TEXT = {
+  PAUSE_REQUESTED: 'Pause ordered', RESUME_AUTHORIZED: 'Resume authorized', STOP_REQUESTED: 'Stop ordered'
+};
+function waterChips_(s) {
+  const c = [];
+  if (s.waterDirective && WDIR_TEXT[s.waterDirective] && (s.waterStatus === 'FLOWING' || s.waterStatus === 'PAUSED')) {
+    const wait = s.waterDirective === 'RESUME_AUTHORIZED' ? 'waiting for the worker to open the valve' : 'water still running until the worker closes the valve';
+    c.push(`<span class="pill hot sm">${esc(WDIR_TEXT[s.waterDirective])}${s.waterDirectiveReason ? ': ' + esc(s.waterDirectiveReason) : ''} (${esc(wait)})</span>`);
+  }
+  if (s.waterStatus === 'PAUSED') c.push(`<span class="pill hot sm">Water paused, valve closed${s.waterPausedAt ? ' since ' + esc(fmtTime(s.waterPausedAt)) : ''}</span>`);
+  return c;
+}
+function openWaterControl(sessionId, afterReload) {
+  const s = state.sessions.find(x => x.id === sessionId) || { id: sessionId };
+  openSheet({
+    title: 'Water control',
+    body: '<p class="hint">Loading the water status\u2026</p>',
+    actions: []
+  });
+  apiCall(ACTIONS.managerWaterState, { sessionId }, 30000).then(r => paintWaterControl_(s, r, afterReload)).catch(err => {
+    $('#sheet-main').innerHTML = `<div class="form-error" role="alert">${esc((err && err.message) || 'Could not load the water status.')}</div><div class="sheet-actions"><button type="button" class="btn" data-sheet="cancel">Close</button></div>`;
+  });
+}
+function paintWaterControl_(s, r, afterReload) {
+  const w = (r && r.water) || {}, dv = (r && r.directive) || {}, wf = String(w.waterFlowStatus || '').toUpperCase();
+  const started = wf === 'FLOWING' || wf === 'PAUSED' || wf === 'CLOSED';
+  const closed = wf === 'CLOSED';
+  const valve = dv.valve || (r && r.targetValve && r.targetValve.label) || 'the zone valve';
+  const bed = (r && r.bedId) || s.bedId || '', who = s.worker || '';
+  const opts = [];   // [directive, button label, progress, danger?]
+  if (!started) opts.push(['CANCEL', 'Cancel run', 'Cancelling the run\u2026']);
+  if (wf === 'FLOWING') { opts.push(['PAUSE', 'Pause water', 'Ordering the pause\u2026']); opts.push(['STOP', 'Stop water', 'Ordering the stop\u2026']); }
+  if (wf === 'PAUSED') { opts.push(['RESUME', 'Resume water', 'Authorizing the resume\u2026']); opts.push(['STOP', 'Stop water', 'Ordering the stop\u2026']); }
+  const stateTxt = wf === 'FLOWING' ? 'Flowing' : wf === 'PAUSED' ? 'Paused, valve closed' + (dv.pausedTotalMinutes ? ' (' + dv.pausedTotalMinutes + ' min paused earlier)' : '') :
+    closed ? 'Closed' + (dv.interrupted ? ' (stopped by manager)' : '') : 'Not started';
+  const pending = dv.open ? `<div class="banner" style="margin:8px 0;"><b>${esc(WDIR_TEXT[dv.state] || dv.state)}</b> by ${esc(dv.byName || dv.by || 'a manager')}${dv.at ? ' at ' + esc(fmtTime(dv.at)) : ''}: ${esc(dv.reason || '')}.<br>${dv.state === 'RESUME_AUTHORIZED' ? 'Water is still off until the worker opens the valve and confirms.' : 'Water is still running until the worker closes the valve and confirms.'} ${dv.state !== 'STOP_REQUESTED' ? 'Stop can still override it.' : ''}</div>` : '';
+  const explain = {
+    notStarted: 'Cancel: water never started, so this is immediate. The worker\u2019s waiting card disappears and the zone lock is released at once.',
+    flowing: 'Pause and Stop are ORDERS. The water keeps running until a worker physically closes the valve and confirms it. The worker\u2019s phone sounds and vibrates with a red banner that shows your reason. Pause then moves the water to PAUSED and stops the water clock. Stop moves it to CLOSED (interrupted) and records the actual flow up to the physical closure.',
+    paused: 'Resume authorizes the worker to reopen the valve. Water stays off until the worker opens it and confirms; the water clock then restarts and the cutoff moves later by the exact time it was paused. Stop ends the run: the worker confirms the valve is off, and the flow is recorded up to when it was paused.',
+    closed: 'The valve is already confirmed closed for this run. Nothing to control.'
+  };
+  const key = !started ? 'notStarted' : closed ? 'closed' : wf === 'PAUSED' ? 'paused' : 'flowing';
+  const rows = sumRows([['Bed', bed], ['Worker', who], ['Water', stateTxt], ['Valve', valve]]);
+  const form = opts.length ? `<label class="field"><span>Reason (required, the worker sees it)</span><input class="input" id="wd-reason" maxlength="300" autocomplete="off" placeholder="e.g. pump pressure alarm, leak at lateral, rain"></label>
+    ${started ? `<label style="display:flex;gap:10px;align-items:flex-start;margin:10px 0;font-size:15px;"><input type="checkbox" id="wd-atvalve" style="margin-top:3px;width:20px;height:20px;"><span>I am at the valve and physically closed/opened it myself <span class="hint" style="display:block;margin:2px 0 0;">Records the order and your own physical action in one step. Leave unticked to send the order to the worker.</span></span></label>` : ''}` : '';
+  const actions = opts.map(([d, label, progress]) => ({
+    label, primary: d !== 'CANCEL' ? d === 'STOP' : true, progress,
+    done: res => directiveDoneText_(d, res),
+    run: async () => {
+      const reason = ($('#wd-reason') ? $('#wd-reason').value : '').trim();
+      if (reason.length < 3) throw apiError('Enter the reason. The worker sees it, and it is kept in the record.', 'INPUT');
+      const atValve = !!($('#wd-atvalve') && $('#wd-atvalve').checked);
+      const res = await apiCall(ACTIONS.waterDirective, { sessionId: s.id, directive: d, reason, atValve }, 45000);
+      if (res && res.attestationFailed) throw apiError(res.message || 'The order was recorded but your valve action was not.', 'PARTIAL');
+      await loadBoard({ silent: true });
+      if (typeof afterReload === 'function') afterReload();
+      return res;
+    }
+  }));
+  $('#sheet-main').innerHTML = `${rows}${pending}${form}<p class="hint">${esc(explain[key])}</p><div class="form-error" id="sheet-error" role="alert" hidden></div>
+    <div class="sheet-actions">${actions.map((a, i) => `<button type="button" class="btn ${a.primary ? 'btn-primary' : ''}" data-sheet="${i}">${esc(a.label)}</button>`).join('')}<button type="button" class="btn" data-sheet="cancel">Close</button></div>`;
+  WCTL_ACTIONS_ = actions;
+  rebindWaterSheet_();
+}
+let WCTL_ACTIONS_ = [];
+function directiveDoneText_(d, res) {
+  const at = res && res.attested;
+  if (d === 'CANCEL') return (res && res.message) || 'Cancelled. The worker\u2019s waiting card is gone and the zone is released.';
+  if (d === 'PAUSE') return at ? 'Water paused. You recorded the valve closed, so the water clock is paused.' : 'Pause ordered. Water is still running until the worker closes the valve and confirms. The worker has an urgent alert.';
+  if (d === 'RESUME') return at ? 'Water resumed. You recorded the valve open; the cutoff moved later by the paused time.' : 'Resume authorized. Water stays off until the worker opens the valve and confirms.';
+  return at ? 'Water stopped. You recorded the valve physically off.' : 'Stop ordered. Water is still running until the worker closes the valve and confirms. The worker has an urgent alert.';
+}
+/* The generic sheet handler was bound for an empty action list while the status loaded; re-run the same progress / completed flow for the real buttons. */
+function rebindWaterSheet_() {
+  const dlg = $('#sheet'), main = $('#sheet-main'), stEl = $('#sheet-status');
+  $('#sheet-body').onclick = async e => {
+    const b = e.target.closest('[data-sheet]'); if (!b) return;
+    if (b.dataset.sheet === 'cancel' || b.dataset.sheet === 'ok') { dlg.close(); return; }
+    if (sheetBusy) return;
+    const a = WCTL_ACTIONS_[Number(b.dataset.sheet)]; if (!a) return;
+    $('#sheet-error').hidden = true;
+    let result;
+    try { sheetBusy = true; $$('#sheet-main [data-sheet]').forEach(x => { x.disabled = true; }); main.hidden = true; stEl.hidden = false;
+      stEl.innerHTML = `<div class="st-bar" role="progressbar" aria-label="${esc(a.progress)}"><i></i></div><div class="st-msg" aria-live="polite">${esc(a.progress)}</div>`;
+      result = await a.run(); sheetBusy = false;
+      stEl.innerHTML = `<div class="st-tick" aria-hidden="true">\u2713</div><div class="st-msg" role="status">${esc(a.done(result))}</div><div class="sheet-actions"><button type="button" class="btn btn-primary" data-sheet="ok" id="sheet-ok">OK</button></div>`;
+      const ok = $('#sheet-ok'); if (ok) ok.focus();
+    } catch (err) {
+      sheetBusy = false; main.hidden = false; stEl.hidden = true;
+      $$('#sheet-main [data-sheet]').forEach(x => { x.disabled = false; });
+      const eb = $('#sheet-error'); eb.textContent = (err && err.message) || 'That did not go through.'; eb.hidden = false;
+    }
+  };
+}
 /* Manager can end any session. Not started (Assigned): clear the dispatch. Started (Active / Paused / Exception): close it, no replacement. */
 function openCloseSession(i) {
   const s = state.sessions[i]; if (!s) return;
@@ -2946,6 +3049,8 @@ const IRR_FILTERS_ = [
   ['all', 'All', () => true],
   ['notStarted', 'Not started', r => r.sessionStatus !== 'COMPLETED' && r.waterFlowStatus === 'NOT_STARTED'],
   ['flowing', 'Flowing', r => r.waterFlowStatus === 'FLOWING' && !r.cutoffOverdue],
+  ['paused', 'Water paused', r => r.waterFlowStatus === 'PAUSED'],
+  ['orders', 'Orders waiting', r => /^(PAUSE_REQUESTED|RESUME_AUTHORIZED|STOP_REQUESTED)$/.test(String(r.directiveState || ''))],
   ['overdue', 'Cutoff passed', r => !!r.cutoffOverdue],
   ['awaiting', 'Awaiting closure', r => !!r.closureOutstanding],
   ['closed', 'Closure confirmed', r => r.waterFlowStatus === 'CLOSED' && r.sessionStatus !== 'COMPLETED'],
@@ -3085,7 +3190,8 @@ function irrRowWater_(r) {
   if (r.sessionStatus === 'COMPLETED') return 'Completed';
   if (r.waterFlowStatus === 'NOT_STARTED') return 'Not started';
   if (r.waterFlowStatus === 'FLOWING') return r.cutoffOverdue ? 'Cutoff passed · awaiting closure' : 'Flowing';
-  if (r.waterFlowStatus === 'CLOSED') return 'Closure confirmed';
+  if (r.waterFlowStatus === 'PAUSED') return 'Water paused · valve closed';
+  if (r.waterFlowStatus === 'CLOSED') return r.interrupted ? 'Stopped by manager · closure confirmed' : 'Closure confirmed';
   return r.waterFlowStatus || '—';
 }
 function renderIrrMonitor() {
@@ -3108,11 +3214,14 @@ function renderIrrMonitor() {
         <span class="chip ${r.cutoffOverdue ? 'crit' : 'neutral'}">${esc(irrRowWater_(r))}</span>
         <span class="chip neutral">Activity: ${esc(String(r.sessionStatus || '').toLowerCase())}</span>
         ${r.overrunFlag ? `<span class="chip med">Overrun ${esc(irrN_(r.overrunSeconds))} s</span>` : ''}
+        ${WDIR_TEXT[r.directiveState] ? `<span class="chip crit">${esc(WDIR_TEXT[r.directiveState])}${r.directiveReason ? ': ' + esc(r.directiveReason) : ''}</span>` : ''}
+        ${Number(r.pausedTotalMinutes) > 0 ? `<span class="chip neutral">Paused ${esc(r.pausedTotalMinutes)} min</span>` : ''}
         ${irrInspChips_(r)}
         <span class="chip neutral">${r.cutoffMethod === 'AUTOMATIC_ZONE_SOLENOID' ? 'Automatic cutoff' : 'Manual cutoff alert'}</span>
       </div>
       <p class="sub">Labor ${esc(irrN_(r.workerLaborMinutes))} min (worker activity) · Hydraulic ${esc(irrN_(r.hydraulicRuntimeMinutes))} min (water flow)</p>
       ${irrInspDetail_(r)}
+      ${r.sessionStatus !== 'COMPLETED' && r.waterFlowStatus !== 'CLOSED' ? `<div class="sheet-actions" style="margin:6px 0"><button type="button" class="btn" data-act="water-control" data-from="monitor" data-sid="${esc(r.sessionId)}">Water control</button></div>` : ''}
       <p class="sub">Cutoff ${esc(irrT_(r.authorizedCutoffAt))}${r.physicalClosureConfirmedAt ? ' · closed ' + esc(irrT_(r.physicalClosureConfirmedAt)) + ' (' + (r.closureVerification === 'INDEPENDENTLY_VERIFIED' ? 'equipment-verified' : 'worker-reported, not sensor-verified') + ')' : ''}</p>
     </div>`).join('') + '</div>';
 }
@@ -3267,6 +3376,7 @@ document.addEventListener('click', e => {
     case 'retry': (LOADERS[t.dataset.view] || (() => {}))(); break;
     case 'reassign': openReassign(i); break;
     case 'close-session': openCloseSession(i); break;
+    case 'water-control': openWaterControl(t.dataset.sid, t.dataset.from === 'monitor' ? loadIrrMonitor : null); break;
     case 'verify-ready': confirmVerifyReady(i); break;
     case 'verify-complete': confirmVerifyComplete(i); break;
     case 'scan-lookup': handleScan($('#scan-input').value); break;
