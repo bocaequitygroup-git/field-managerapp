@@ -3179,7 +3179,7 @@ async function loadIrrMonitor() {
   const box = $('#im-list');
   box.innerHTML = skeleton(4);
   try {
-    const [res] = await Promise.all([apiCall(ACTIONS.waterDashboard, { sinceDays: 14 }), ensureWorkers()]);
+    const [res] = await Promise.all([apiCall(ACTIONS.waterDashboard, { sinceDays: 14 }, 60000), ensureWorkers()]);   // the server reads the sheets once per row: allow 60 s, as ranch_aab.html does
     IM.rows = (res && res.rows) || [];
     IM.overdue = (res && res.overdueCutoffs) || 0;
     IM.outstanding = (res && res.outstandingClosures) || 0;
