@@ -3194,6 +3194,76 @@ function irrRowWater_(r) {
   if (r.waterFlowStatus === 'CLOSED') return r.interrupted ? 'Stopped by manager · closure confirmed' : 'Closure confirmed';
   return r.waterFlowStatus || '—';
 }
+/* ----- Inline water orders on the Irrigation monitor (ACT_031). Same server route as Water control (water-directive).
+   A tap is an ORDER: the worker must physically operate the valve and confirm it on the worker app. ----- */
+const IRR_ROW_DIR_TXT_ = { PAUSE: 'Pause ordered', RESUME: 'Resume authorized', STOP: 'Stop ordered', CANCEL: 'Run cancelled' };
+function irrRowDirButtons_(r) {
+  const sid = String(r.sessionId || '').replace(/[^A-Za-z0-9_-]/g, '');
+  if (!sid || !r.operatingMode || r.sessionStatus === 'COMPLETED' || r.physicalClosureConfirmedAt) return '';
+  const wf = String(r.waterFlowStatus || '').trim().toUpperCase();
+  const d = String(r.directiveState || '').trim().toUpperCase();
+  const pending = (d === 'PAUSE_REQUESTED' || d === 'RESUME_AUTHORIZED' || d === 'STOP_REQUESTED') && (wf === 'FLOWING' || wf === 'PAUSED');
+  const btn = (dir, label, danger, disabled) => `<button type="button" class="btn" style="width:auto;margin:4px 6px 0 0;padding:6px 12px;${danger ? 'color:#B3261E;border-color:#B3261E;' : ''}" ${disabled ? 'disabled' : ''} onclick="irrRowDirOpen_('${sid}','${dir}')">${esc(label)}</button>`;
+  let btns = '';
+  if (wf === '' || wf === 'NOT_STARTED') btns += btn('CANCEL', 'Cancel water', false, false);
+  if (wf === 'FLOWING') btns += btn('PAUSE', 'Pause water', false, pending) + btn('STOP', 'Stop water', true, false);
+  if (wf === 'PAUSED') btns += btn('RESUME', 'Resume water', false, pending) + btn('STOP', 'Stop water', true, false);
+  if (!btns) return '';
+  const note = pending ? `<p class="sub" style="color:#8A5A00;font-weight:700;">\u23f3 ${esc(IRR_ROW_DIR_TXT_[d.replace('_REQUESTED','').replace('_AUTHORIZED','')] || d)} awaiting the worker at the valve</p>` : '';
+  return `<div style="margin:6px 0;">${note}${btns}</div>`;
+}
+function irrRowDirDone_(dir, res, atValve) {
+  const at = !!(res && res.attested) || !!atValve;
+  if (dir === 'CANCEL') return (res && res.message) || 'Run cancelled. The zone is released.';
+  if (dir === 'PAUSE') return at ? 'Water paused. The valve closure was recorded.' : 'Pause ordered. Water keeps running until the worker closes the valve and confirms.';
+  if (dir === 'RESUME') return at ? 'Water resumed. The cutoff moves later by the paused time.' : 'Resume authorized. Water stays off until the worker opens the valve and confirms.';
+  return at ? 'Water stopped. The valve-off was recorded.' : 'Stop ordered. Water keeps running until the worker closes the valve and confirms.';
+}
+function irrRowDirOpen_(sid, dir) {
+  const T = { CANCEL: 'Cancel this water run', PAUSE: 'Pause the water', RESUME: 'Resume the water', STOP: 'Stop the water' };
+  const H = { CANCEL: 'The water never started, so this takes effect at once. The worker\u2019s waiting card is removed and the zone is released.',
+    PAUSE: 'This is an order. The water keeps running until the worker closes the valve and confirms it on their phone.',
+    RESUME: 'This authorizes the worker to reopen the valve. Water stays off until the worker opens it and confirms.',
+    STOP: 'This is an order to end the water. The water keeps running until the worker closes the valve and confirms it.' };
+  const old = document.getElementById('irrRowDirOverlay'); if (old) old.remove();
+  const ov = document.createElement('div'); ov.id = 'irrRowDirOverlay';
+  ov.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,.45);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
+  ov.innerHTML = `<div role="dialog" aria-modal="true" aria-labelledby="irrRowDirTitle" style="background:#fff;color:#111;border-radius:12px;max-width:440px;width:100%;padding:18px;box-shadow:0 10px 30px rgba(0,0,0,.3);">
+    <h3 id="irrRowDirTitle" style="margin:0 0 6px;">${esc(T[dir] || 'Water order')}</h3>
+    <p class="hint" style="margin:0 0 10px;">${esc(H[dir] || '')}</p>
+    <label style="display:block;font-weight:600;">Reason (required, the worker sees it)</label>
+    <input id="irrRowDirReason" class="input" maxlength="300" autocomplete="off" placeholder="e.g. pump pressure alarm, leak at lateral, rain" style="width:100%;margin-top:4px;">
+    ${dir === 'CANCEL' ? '' : `<label style="display:flex;gap:8px;align-items:flex-start;margin-top:10px;"><input type="checkbox" id="irrRowDirAtValve" style="margin-top:3px;"><span>I am at the valve and physically did it myself. Leave unticked to send the order to the worker.</span></label>`}
+    <div id="irrRowDirErr" role="alert" style="color:#B3261E;margin-top:8px;min-height:1em;"></div>
+    <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px;">
+      <button type="button" class="btn" style="width:auto;" id="irrRowDirNo">Close</button>
+      <button type="button" class="btn btn-primary" style="width:auto;" id="irrRowDirGo">${esc(T[dir] || 'Send')}</button>
+    </div></div>`;
+  document.body.appendChild(ov);
+  const close = () => ov.remove();
+  ov.addEventListener('click', e => { if (e.target === ov) close(); });
+  ov.querySelector('#irrRowDirNo').onclick = close;
+  ov.querySelector('#irrRowDirGo').onclick = async () => {
+    const reason = String(ov.querySelector('#irrRowDirReason').value || '').trim();
+    const err = ov.querySelector('#irrRowDirErr');
+    if (reason.length < 3) { err.textContent = 'Enter the reason first (at least 3 characters).'; return; }
+    const cb = ov.querySelector('#irrRowDirAtValve');
+    const atValve = !!(cb && cb.checked);
+    const go = ov.querySelector('#irrRowDirGo'); go.disabled = true; go.textContent = 'Sending\u2026'; err.textContent = '';
+    try {
+      const res = await apiCall(ACTIONS.waterDirective, { sessionId: sid, directive: dir, reason: reason, atValve: atValve }, 45000);
+      close();
+      if (res && res.attestationFailed) toast(res.message || 'The order was recorded but your valve action was not.');
+      else toast(irrRowDirDone_(dir, res, atValve));
+      await loadIrrMonitor();
+    } catch (e) {
+      go.disabled = false; go.textContent = T[dir] || 'Send';
+      err.textContent = (e && e.message) || 'Not sent. Check the connection and try again.';
+    }
+  };
+  setTimeout(() => { const i = ov.querySelector('#irrRowDirReason'); if (i) i.focus(); }, 0);
+}
+
 function renderIrrMonitor() {
   $('#im-meta').textContent = `${IM.overdue} cutoff(s) passed · ${IM.outstanding} awaiting physical closure · last 14 days`;
   $('#im-chips').innerHTML = IRR_FILTERS_.map(([k, label, fn]) => {
@@ -3221,6 +3291,7 @@ function renderIrrMonitor() {
       </div>
       <p class="sub">Labor ${esc(irrN_(r.workerLaborMinutes))} min (worker activity) · Hydraulic ${esc(irrN_(r.hydraulicRuntimeMinutes))} min (water flow)</p>
       ${irrInspDetail_(r)}
+      ${irrRowDirButtons_(r)}
       ${r.sessionStatus !== 'COMPLETED' && r.waterFlowStatus !== 'CLOSED' ? `<div class="sheet-actions" style="margin:6px 0"><button type="button" class="btn" data-act="water-control" data-from="monitor" data-sid="${esc(r.sessionId)}">Water control</button></div>` : ''}
       <p class="sub">Cutoff ${esc(irrT_(r.authorizedCutoffAt))}${r.physicalClosureConfirmedAt ? ' · closed ' + esc(irrT_(r.physicalClosureConfirmedAt)) + ' (' + (r.closureVerification === 'INDEPENDENTLY_VERIFIED' ? 'equipment-verified' : 'worker-reported, not sensor-verified') + ')' : ''}</p>
     </div>`).join('') + '</div>';
