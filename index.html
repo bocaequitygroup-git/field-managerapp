@@ -603,6 +603,7 @@ body.has-bnav #toast { bottom: calc(92px + env(safe-area-inset-bottom, 0px)); }
     <div class="viewbar"><button class="btn btn-back" data-act="back" type="button">Board</button><h2 id="h-irr-mon" tabindex="-1">Irrigation monitor</h2></div>
     <p class="meta" id="im-meta"></p>
     <div class="chips" id="im-chips" style="margin:8px 0 12px;"></div>
+    <div id="im-req"></div>
     <div id="im-list"></div>
   </section>
 
@@ -2391,7 +2392,9 @@ function renderQueue() {
         <div class="group"><div class="group-head"><b>${esc(gr.label)}</b><span class="sub">${esc(gr.crop)}</span></div>
         ${gr.items.map(it => `<div class="item stripe ${b.cls}">
           <div class="item-top"><span class="item-title">${esc(g(it, 'title', 'task', 'description', 'reason', 'message') || 'Task')}</span><span class="item-time">${esc(fmtDateTime(g(it, 'dueTime', 'due', 'dueDate')))}</span></div>
-          ${g(it, 'detail', 'details', 'reason') && g(it, 'title', 'task') ? `<p>${esc(g(it, 'detail', 'details', 'reason'))}</p>` : ''}
+          ${String(g(it, 'detail') || '').indexOf('[SUPPLEMENTAL_WATER]') === 0 ? (x => `<p><b>Worker requests more water.</b> ${esc(x.reason || '')}${x.observations ? ' · ' + esc(x.observations) : ''}</p>
+          <button type="button" class="btn btn-primary" data-act="nav" data-view="view-irr-monitor">Review request</button>`)(irrXReq_(g(it, 'detail')))
+          : g(it, 'detail', 'details', 'reason') && g(it, 'title', 'task') ? `<p>${esc(g(it, 'detail', 'details', 'reason'))}</p>` : ''}
           <p class="sub">${[g(it, 'bedId', 'bed') && 'Bed ' + g(it, 'bedId', 'bed'), g(it, 'taskType', 'type'), (v => v ? 'Assigned to ' + workerName(v) : '')(g(it, 'assignedTo', 'workerName'))].filter(Boolean).map(esc).join(', ')}</p>
         </div>`).join('')}</div>`).join('') : '<p class="sub">Nothing in this group.</p>'}
     </section>`;
@@ -2950,11 +2953,12 @@ const IRR_FILTERS_ = [
   ['completed', 'Completed', r => r.sessionStatus === 'COMPLETED']
 ];
 /* Post-irrigation check, early stop, gallons and additional-water requests, joined to each run by Session_ID (read-only). */
-const IMX = { map: {}, req: {}, at: 0, busy: false };
+const IMX = { map: {}, req: {}, form: {}, done: {}, at: 0, busy: false };
 function irrXReq_(d) {
   const t = String(d || ''), pick = k => { const m = t.match(new RegExp(k + '=([^;]*)')); return m ? m[1].trim() : ''; };
   const i = t.indexOf('observations=');
-  return { reason: pick('reason'), obs: i >= 0 ? t.slice(i + 13).trim() : '', originalGallons: pick('originalGallons') };
+  return { reason: pick('reason'), observations: i >= 0 ? t.slice(i + 13).trim() : '', originalGallons: pick('originalGallons'),
+           originalMinutes: pick('originalMinutes'), findings: pick('findings'), inspected: pick('inspected') === 'YES', workerId: pick('workerId') };
 }
 async function irrInspLoad_() {
   if (IMX.busy || Date.now() - IMX.at < 20000) return;
@@ -2963,9 +2967,14 @@ async function irrInspLoad_() {
     const hist = await apiCall('get-activity-history', { dateRange: { start: new Date(Date.now() - 14 * 86400000).toISOString(), end: new Date(Date.now() + 86400000).toISOString() }, filters: { activityName: 'Irrigation' } }, 60000);
     IMX.map = {};
     (Array.isArray(hist) ? hist : []).forEach(x => { const sid = String(x.Session_ID || '').trim(); if (sid && String(x.Activity_Name || '').trim() === 'Irrigation') IMX.map[sid] = x; });
-    const q = await apiCall('get-daily-queue', {}, 30000);
     IMX.req = {};
-    ((q && q.attention) || []).forEach(it => { const d = String(it.detail || ''); if (d.indexOf('[SUPPLEMENTAL_WATER]') !== 0) return; const m = d.match(/sessionId=([^;]*)/); if (m) IMX.req[m[1].trim()] = irrXReq_(d); });
+    try {
+      const wr = await apiCall('get-additional-water-requests', {}, 30000);
+      ((wr && wr.requests) || []).forEach(x => { if (x.status === 'PENDING' && x.sessionId) IMX.req[x.sessionId] = x; });
+    } catch (e1) {   // older server without the list route: read the open requests off the manager queue
+      const q = await apiCall('get-daily-queue', {}, 30000);
+      ((q && q.attention) || []).forEach(it => { const d = String(it.detail || ''); if (d.indexOf('[SUPPLEMENTAL_WATER]') !== 0) return; const m = d.match(/sessionId=([^;]*)/); if (m) IMX.req[m[1].trim()] = Object.assign(irrXReq_(d), { sessionId: m[1].trim(), bedId: it.bedId || '' }); });
+    }
   } catch (e) { /* keep what was loaded; the monitor still shows the water facts */ }
   IMX.at = Date.now(); IMX.busy = false;
   renderIrrMonitor();
@@ -2995,9 +3004,71 @@ function irrInspDetail_(r) {
     if (n) h += '<p class="sub"><b>Inspection notes:</b> ' + esc(n) + '</p>';
     if (x.Actual_Gallons_Applied !== '' && x.Actual_Gallons_Applied != null) h += '<p class="sub">Gallons: ' + esc(x.Actual_Gallons_Applied) + ' applied · ' + esc(x.Calculated_Gallons || '—') + ' calculated (estimate) · variance ' + esc(x.Gallons_Variance || '—') + '</p>';
   }
-  if (q) h += '<p class="sub"><b>Additional water requested:</b> ' + esc(q.reason || '—') + (q.obs ? ' · observations: ' + esc(q.obs) : '') + '. Not approved yet. Approve it in the Board\'s irrigation runs screen, which creates a new run.</p>';
+  if (q) h += '<p class="sub"><b>Additional water requested:</b> ' + esc(q.reason || '—') + (q.observations ? ' · observations: ' + esc(q.observations) : '') + '. Approve or decline it under "Additional water requests" at the top of this screen.</p>';
+  if (IMX.done[sid]) h += '<p class="sub"><b>' + esc(IMX.done[sid]) + '</b></p>';
   return h;
 }
+
+/* ----- Additional water requests (ACT_031) -----
+   A worker who inspected a bed after its run and found it still needs water sends a request with an explanation (request-additional-water).
+   Here the manager enters the extra GALLONS and approves (approve-additional-water: the server creates a NEW irrigation run for that bed and
+   worker, runtime at the original run's rate; the original run is not changed), or declines with a reason the worker sees. */
+function wrForm_(sid) { return IMX.form[sid] || (IMX.form[sid] = { gal: '', note: '', decline: false, why: '', busy: false, err: '' }); }
+function wrWhen_(t) { const d = t ? new Date(t) : null; return d && !isNaN(d) ? d.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : ''; }
+function renderWaterReqs_() {
+  const box = $('#im-req'); if (!box) return;
+  const list = Object.values(IMX.req);
+  if (!list.length) { box.innerHTML = ''; return; }
+  box.innerHTML = '<h3 style="margin:4px 0 8px;">Additional water requests (' + list.length + ')</h3><div class="list">' + list.map(q => {
+    const sid = String(q.sessionId || ''), f = wrForm_(sid), a = esc(sid);
+    const who = q.workerName || workerName(q.workerId) || q.workerId || '';
+    return `<div class="item stripe crit">
+      <div class="item-top"><span class="item-title">${esc(q.bedId || '')} · ${esc(who)}</span><span class="item-time">${esc(wrWhen_(q.requestedAt))}</span></div>
+      <div class="chips"><span class="chip ${q.inspected ? 'neutral' : 'med'}">${q.inspected ? 'Worker confirmed post-irrigation inspection' : 'Inspection not confirmed (older request)'}</span><span class="chip neutral">Run ${a}</span></div>
+      <p class="sub"><b>Why:</b> ${esc(q.reason || '—')}</p>
+      ${q.observations ? `<p class="sub"><b>Observations:</b> ${esc(q.observations)}</p>` : ''}
+      ${q.findings ? `<p class="sub"><b>Post-irrigation check:</b> ${esc(q.findings)}</p>` : ''}
+      <p class="sub">Original run: ${esc(q.originalGallons || '—')} gal in ${esc(q.originalMinutes || '—')} min authorized. Approving creates a NEW irrigation task for this bed and worker; runtime is set from the original run's rate. The original run is not changed.</p>
+      ${f.decline ? `
+      <label class="field"><span>Why is it declined? (the worker sees this)</span><input class="input" type="text" maxlength="300" value="${esc(f.why)}" data-wr-input="why" data-sid="${a}"></label>
+      ${f.err ? `<p class="sub" style="color:#b00020;">${esc(f.err)}</p>` : ''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;"><button type="button" class="btn btn-primary" data-act="wr-decline" data-sid="${a}" ${f.busy ? 'disabled' : ''}>${f.busy ? 'Declining…' : 'Decline request'}</button><button type="button" class="btn" data-act="wr-cancel" data-sid="${a}" ${f.busy ? 'disabled' : ''}>Back</button></div>` : `
+      <label class="field"><span>Additional gallons to apply</span><input class="input" type="number" min="0" step="0.1" inputmode="decimal" value="${esc(f.gal)}" data-wr-input="gal" data-sid="${a}"></label>
+      <label class="field"><span>Note to the worker (optional)</span><input class="input" type="text" maxlength="300" value="${esc(f.note)}" data-wr-input="note" data-sid="${a}"></label>
+      ${f.err ? `<p class="sub" style="color:#b00020;">${esc(f.err)}</p>` : ''}
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;"><button type="button" class="btn btn-primary" data-act="wr-approve" data-sid="${a}" ${f.busy ? 'disabled' : ''}>${f.busy ? 'Creating new run…' : 'Approve and create run'}</button><button type="button" class="btn" data-act="wr-decline-open" data-sid="${a}" ${f.busy ? 'disabled' : ''}>Decline…</button></div>`}
+    </div>`;
+  }).join('') + '</div>';
+}
+async function wrApprove_(sid) {
+  const f = wrForm_(sid), q = IMX.req[sid]; if (!q || f.busy) return;
+  const gal = Number(f.gal);
+  if (!(gal > 0)) { f.err = 'Enter the additional gallons (more than zero).'; renderWaterReqs_(); return; }
+  if (!confirm('Approve ' + gal + ' more gallons for ' + (q.bedId || 'this bed') + '? A new irrigation task is created for the same worker.')) return;
+  f.busy = true; f.err = ''; renderWaterReqs_();
+  try {
+    const r = await apiCall('approve-additional-water', { sessionId: sid, approvedGallons: gal, managerNote: String(f.note || '').trim() }, 240000);
+    const runs = (r && r.createdSessions || []).join(', ');
+    IMX.done[sid] = 'Approved ' + gal + ' gal' + (r && r.runtimeMinutes ? ' (' + Math.round(Number(r.runtimeMinutes) * 10) / 10 + ' min)' : '') + '. New irrigation task' + (runs ? ' ' + runs : '') + ' created.';
+    delete IMX.req[sid]; delete IMX.form[sid];
+    toast(IMX.done[sid]);
+  } catch (err) { f.err = 'Not approved: ' + (err.message || 'unknown error') + ' No run was created; the request is still open.'; }
+  f.busy = false; renderIrrMonitor();
+}
+async function wrDecline_(sid) {
+  const f = wrForm_(sid), q = IMX.req[sid]; if (!q || f.busy) return;
+  const why = String(f.why || '').trim();
+  if (!why) { f.err = 'Enter why the request is declined. The worker sees it.'; renderWaterReqs_(); return; }
+  f.busy = true; f.err = ''; renderWaterReqs_();
+  try {
+    await apiCall('decline-additional-water', { sessionId: sid, declineReason: why }, 60000);
+    IMX.done[sid] = 'Additional water declined: ' + why;
+    delete IMX.req[sid]; delete IMX.form[sid];
+    toast('Request declined. The worker will see your reason.');
+  } catch (err) { f.err = 'Not declined: ' + (err.message || 'unknown error'); }
+  f.busy = false; renderIrrMonitor();
+}
+document.addEventListener('input', e => { const t = e.target.closest('[data-wr-input]'); if (t) wrForm_(t.dataset.sid)[t.dataset.wrInput] = t.value; });
 
 async function loadIrrMonitor() {
   const box = $('#im-list');
@@ -3025,6 +3096,7 @@ function renderIrrMonitor() {
   }).join('');
   const fn = (IRR_FILTERS_.find(f => f[0] === IM.filter) || IRR_FILTERS_[0])[2];
   const rows = IM.rows.filter(fn);
+  renderWaterReqs_();
   if (Date.now() - IMX.at >= 20000 && !IMX.busy) irrInspLoad_();
   const note = '<p class="hint">Post-irrigation check results and additional-water requests are shown on each run. Closure times are worker-reported unless marked equipment-verified.</p>';
   if (!rows.length) { $('#im-list').innerHTML = note + empty('No irrigation runs here', 'Nothing matches this filter in the last 14 days.'); return; }
@@ -3186,6 +3258,10 @@ document.addEventListener('click', e => {
     case 'refresh': (LOADERS[ui.view] || (() => {}))(); break;
     case 'nav': switchView(t.dataset.view); break;
     case 'irr-filter': IM.filter = t.dataset.f; renderIrrMonitor(); break;
+    case 'wr-approve': wrApprove_(t.dataset.sid); break;
+    case 'wr-decline': wrDecline_(t.dataset.sid); break;
+    case 'wr-decline-open': { const f = wrForm_(t.dataset.sid); f.decline = true; f.err = ''; renderWaterReqs_(); break; }
+    case 'wr-cancel': { const f = wrForm_(t.dataset.sid); f.decline = false; f.err = ''; renderWaterReqs_(); break; }
     case 'more': setMore_($('#more-panel').hidden); break;
     case 'back': switchView('view-board'); break;
     case 'retry': (LOADERS[t.dataset.view] || (() => {}))(); break;
